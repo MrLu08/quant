@@ -1,0 +1,43 @@
+{
+  "experiment": "stock_eval_hs_a_100m",
+  "window": {
+    "start_date": "2021-01-04",
+    "end_date": "2026-12-04",
+    "is_end": "2024-12-31",
+    "oos_start": "2025-01-01",
+    "warmup_days": 90
+  },
+  "universe": {
+    "id": "hs_a_no_st_listed60d_amt100m",
+    "markets": ["SH", "SZ"],
+    "exclude_st": true,
+    "min_listed_days": 60,
+    "min_amt_ma20": 100000000.0,
+    "exclude_0930": true
+  },
+  "preprocess": {
+    "id": "mad5_ols_ind84_logamt20_zscore",
+    "n_mad": 5.0,
+    "industry_col": "industry_code",
+    "size_col": "log_amt_ma20",
+    "min_ind_count": 5
+  },
+  "factors": [
+    "rev_20d",
+    "amt_ratio_20d",
+    "vol_20d"
+  ],
+  "factor_directions": {
+    "rev_20d": 1.0,
+    "amt_ratio_20d": 1.0,
+    "vol_20d": 1.0
+  },
+  "eval": {
+    "holding_days": 5,
+    "n_quantiles": 5,
+    "top_n": 50,
+    "ret_mode": "open_to_open",
+    "one_way_cost": 0.0015,
+    "decay_horizons": [1, 3, 5, 10, 20]
+  }
+}

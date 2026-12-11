@@ -1,0 +1,39 @@
+{
+  "experiment": "phase1_v1_clean",
+  "start_date": "2021-01-04",
+  "end_date": "2026-10-30",
+  "is_end": "2024-12-31",
+  "oos_start": "2025-01-01",
+  "markets": ["SH", "SZ"],
+  "exclude_st": true,
+  "min_listed_days": 60,
+  "min_amt_ma20": 30000000.0,
+  "warmup_days": 90,
+  "exclude_0930": true,
+  "industry_col": "industry_code",
+  "size_col": "log_amt_ma20",
+  "factors": [
+    "rev_20d",
+    "vol_20d",
+    "amt_ratio_20d",
+    "intra_pv_corr_20d",
+    "close30_ratio_20d"
+  ],
+  "factor_directions": {
+    "rev_20d": 1.0,
+    "vol_20d": 1.0,
+    "amt_ratio_20d": 1.0,
+    "intra_pv_corr_20d": 1.0,
+    "close30_ratio_20d": -1.0
+  },
+  "holding_days_eval": 5,
+  "akquant": {
+    "rebalance_freq": 5,
+    "top_n": 50,
+    "hold_top_n": 100,
+    "rebalance_tolerance": 0.005,
+    "initial_cash": 1000000.0,
+    "broker_profile": "cn_stock_t1_low_fee",
+    "report_title": "Phase 1 v1 策略回测报告（剔ST+OLS双中性+Buffer50/100）"
+  }
+}

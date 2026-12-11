@@ -1,0 +1,71 @@
+{
+  "experiment": "etf_eval_sw_l1_24",
+  "window": {
+    "start_date": "2021-01-04",
+    "end_date": "2026-12-04",
+    "is_end": "2025-12-31",
+    "oos_start": "2026-01-01",
+    "warmup_days": 800,
+    "sector_warmup_days": 90
+  },
+  "universe": {
+    "id": "sw_l1_24_rep_etfs",
+    "markets": ["SH", "SZ"],
+    "min_listed_days": 60,
+    "exclude_0930": true,
+    "defense_symbol": "511010.SH",
+    "etf_to_sector": {
+      "159997.SZ": "电子",
+      "515880.SH": "通信",
+      "159998.SZ": "计算机",
+      "512980.SH": "传媒",
+      "512800.SH": "银行",
+      "512880.SH": "非银金融",
+      "512010.SH": "医药生物",
+      "159928.SZ": "食品饮料",
+      "159996.SZ": "家用电器",
+      "516110.SH": "汽车",
+      "516160.SH": "电力设备",
+      "512660.SH": "国防军工",
+      "562500.SH": "机械设备",
+      "159870.SZ": "基础化工",
+      "512400.SH": "有色金属",
+      "515220.SH": "煤炭",
+      "159930.SZ": "石油石化",
+      "515210.SH": "钢铁",
+      "159745.SZ": "建筑材料",
+      "516970.SH": "建筑装饰",
+      "512200.SH": "房地产",
+      "159611.SZ": "公用事业",
+      "159825.SZ": "农林牧渔",
+      "159766.SZ": "社会服务"
+    }
+  },
+  "factors": [
+    "etf_mom_continuity",
+    "etf_trend_r2",
+    "etf_crowd_amt",
+    "sec_breadth_20d",
+    "sec_down_vol_20d",
+    "sec_intraday_clv_20d"
+  ],
+  "factor_directions": {
+    "etf_mom_continuity": 1.0,
+    "etf_trend_r2": 1.0,
+    "etf_crowd_amt": -1.0,
+    "sec_breadth_20d": 1.0,
+    "sec_down_vol_20d": 1.0,
+    "sec_intraday_clv_20d": 1.0
+  },
+  "eval": {
+    "eligible_col": "in_pool",
+    "min_cs_n": 12,
+    "n_quantiles": 4,
+    "top_n": 5,
+    "ret_mode": "open_to_open",
+    "one_way_cost": 0.0003,
+    "compare_horizons": [5, 10, 20],
+    "include_month_end": true,
+    "decay_horizons": [1, 3, 5, 10, 20]
+  }
+}

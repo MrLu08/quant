@@ -1,0 +1,36 @@
+# Local Parquet lake & outputs
+data/
+outputs/
+logs/
+*.parquet
+*.feather
+*.h5
+*.pkl
+*.db
+*.duckdb
+*.sqlite
+*.sqlite3
+
+# Python & test caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Secrets & OS junk
+.env
+.env.*
+*.key
+*.pem
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
