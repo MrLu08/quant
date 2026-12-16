@@ -1,0 +1,83 @@
+{
+  "experiment": "auto_factor_csi1000_v2",
+  "window": {
+    "start_date": "2021-01-04",
+    "is_end": "2025-12-31",
+    "oos_start": "2026-01-01",
+    "oos_end": "2026-12-08",
+    "warmup_days": 90
+  },
+  "universe": {
+    "id": "csi1000_pit_v2",
+    "index_code": "000852.XSHG",
+    "markets": ["SH", "SZ"],
+    "exclude_st": false,
+    "use_pit_st": true,
+    "min_listed_days": 60,
+    "min_amt_ma20": 0.0,
+    "load_min_k": false,
+    "load_sw_l1": true,
+    "load_valuation_daily": true
+  },
+  "preprocess": {
+    "id": "mad5_ols_swl1_logcircmv_zscore",
+    "n_mad": 5.0,
+    "industry_col": "sw_l1_name",
+    "size_col": "log_circ_mv",
+    "min_ind_count": 5
+  },
+  "dsl": {
+    "max_depth": 7,
+    "max_nodes": 20,
+    "max_similarity": 0.75,
+    "allow_min_k": false
+  },
+  "pure_eval": {
+    "holding_days": 5,
+    "n_quantiles": 10,
+    "one_way_cost": 0.0015,
+    "min_coverage": 0.85,
+    "min_retention": 0.60,
+    "core_min_o2o_ric": 0.020,
+    "core_min_mono": 0.50,
+    "core_require_net_long_pos": false,
+    "core_require_worst_phase_pos": true,
+    "satellite_min_o2o_ric": 0.012,
+    "min_pos_ric_years": 0,
+    "corr_warn_threshold": 0.70,
+    "decay_horizons": [1, 2, 3, 4, 5, 10, 15, 20],
+    "half_life_max_lag": 20
+  },
+  "engine": {
+    "eval_mode": "pure_v2",
+    "conversation_mode": "multi_turn",
+    "enable_tede_pruning": true,
+    "rounds": 5,
+    "batch_size": 10,
+    "temperature": 0.4,
+    "max_output_tokens": 128000,
+    "max_feedback_accepted": 16,
+    "max_feedback_failed": 12
+  },
+  "gp_refine": {
+    "enabled": true,
+    "population_size": 32,
+    "generations": 5,
+    "max_evals": 160,
+    "hof_size": 20,
+    "post_llm_rounds": 1,
+    "seed": 42
+  },
+  "llm": {
+    "base_url_env": "AUTOFACTOR_LLM_BASE_URL",
+    "api_key_env": "AUTOFACTOR_LLM_API_KEY",
+    "model_env": "AUTOFACTOR_LLM_MODEL",
+    "default_model": "deepseek-chat",
+    "reasoning_effort": "max",
+    "timeout_s": 450,
+    "min_interval_s": 1.5,
+    "max_retries": 2,
+    "max_calls_per_run": 80,
+    "max_total_tokens_per_run": 5000000
+  }
+}
