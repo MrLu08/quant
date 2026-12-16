@@ -1,0 +1,36 @@
+{
+  "nodes": [
+    {
+      "id": "source-primary",
+      "role": "source",
+      "label": "Upstream Feed",
+      "host": "127.0.0.1",
+      "port": 19001,
+      "probe_type": "tcp",
+      "enabled": false
+    },
+    {
+      "id": "lake-compute",
+      "role": "compute",
+      "label": "Parquet Lake Engine",
+      "host": "127.0.0.1",
+      "port": 8051,
+      "probe_type": "local",
+      "enabled": true
+    },
+    {
+      "id": "observer-ui",
+      "role": "observer",
+      "label": "Read-Only Console",
+      "host": "127.0.0.1",
+      "port": 8050,
+      "probe_type": "local",
+      "enabled": true
+    }
+  ],
+  "probe": {
+    "machine_interval_s": 30,
+    "manual_cooldown_s": 3.0,
+    "timeout_s": 1.5
+  }
+}

@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Quant Lake Console · Read-Only Observability</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body data-demo="{{ 'true' if demo_mode else 'false' }}" data-ws-url="{{ ws_url }}">
+<div class="shell">
+  <header class="topbar">
+    <div>
+      <div class="brand">Quant Lake <span>Observability Console</span></div>
+      <div class="subtitle">Parquet 数据湖治理与实时任务只读监控（{{ 'Demo 预览模式' if demo_mode else 'Live 元数据模式' }}）</div>
+    </div>
+    <div class="topbar-right">
+      <div id="connection" class="pill pill-offline">CONNECTING</div>
+      <div id="clock" class="clock">—</div>
+    </div>
+  </header>
+
+  <section class="hero card">
+    <div class="hero-main">
+      <div class="hero-heading">
+        <div class="run-summary">
+          <div class="eyebrow-row">
+            <div class="eyebrow">CURRENT RUN</div>
+            <span id="run-channel-pill" class="channel-pill" hidden></span>
+          </div>
+          <h1 id="run-title">等待任务</h1>
+          <div id="run-meta" class="muted">—</div>
+        </div>
+        <div id="worker-lanes" class="worker-lanes"></div>
+      </div>
+      <div class="progress-wrap">
+        <div class="progress"><div id="progress-bar" class="progress-fill"></div></div>
+        <div class="progress-readout">
+          <span id="landed-rows-readout">—</span>
+          <span id="progress-text">0 / 0 batches</span>
+        </div>
+      </div>
+    </div>
+    <div class="hero-side">
+      <div class="metric big">
+        <div class="metric-label">累计落盘</div>
+        <div id="landed-bytes" class="metric-value">—</div>
+        <div id="landed-detail" class="landed-detail"></div>
+      </div>
+      <div class="metric big">
+        <div class="metric-label">实时吞吐</div>
+        <div id="kpi-speed" class="metric-value">—</div>
+        <div id="kpi-mbps" class="landed-detail">—</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="card link-health" id="link-health">
+    <div class="health-item"><span class="health-label" id="node-label-0">上游数据源</span><span id="node-health-0" class="health-value">—</span></div>
+    <div class="health-item"><span class="health-label" id="node-label-1">计算存储节点</span><span id="node-health-1" class="health-value">—</span></div>
+    <div class="health-item"><span class="health-label" id="node-label-2">只读观测台</span><span id="node-health-2" class="health-value">—</span></div>
+    <div class="health-item"><span class="health-label">WebSocket</span><span id="health-ws" class="health-value">initializing…</span></div>
+    <div class="health-item"><span class="health-label">监控延迟</span><span id="health-latency" class="health-value">—</span></div>
+  </section>
+
+  <section class="card qa-card" id="qa-card">
+    <div class="qa-head">
+      <div class="qa-title-wrap">
+        <div class="eyebrow">DATA QA · DUCKDB L1–L5 ZERO-SAMPLING AUDIT</div>
+        <div class="qa-title-row">
+          <h2 id="qa-title">等待校验</h2>
+          <span id="qa-config" class="qa-config">—</span>
+        </div>
+        <div id="qa-meta" class="muted small">—</div>
+      </div>
+      <div id="qa-state" class="pill pill-idle">IDLE</div>
+    </div>
+    <div class="progress-wrap qa-progress-wrap">
+      <div class="progress"><div id="qa-progress-bar" class="progress-fill"></div></div>
+      <div class="progress-readout"><span id="qa-progress-text">0 / 0 文件</span></div>
+    </div>
+    <div class="qa-stats">
+      <div class="qa-stat"><span class="qa-stat-label">已验行数</span><span id="qa-rows" class="qa-stat-value">—</span></div>
+      <div class="qa-stat"><span class="qa-stat-label">重复主键</span><span id="qa-dups" class="qa-stat-value">—</span></div>
+      <div class="qa-stat"><span class="qa-stat-label">异常 / 越界</span><span id="qa-issues" class="qa-stat-value">—</span></div>
+      <div class="qa-stat"><span class="qa-stat-label">吞吐 / 耗时</span><span id="qa-speed" class="qa-stat-value">—</span></div>
+    </div>
+  </section>
+
+  <section class="card topology-card">
+    <div class="card-head topo-head">
+      <div class="topo-head-left">
+        <h2>3 节点数据流与低负载按需探活态势</h2>
+        <div id="topology-state" class="pill pill-online">READY</div>
+      </div>
+      <div class="topo-controls">
+        <span id="probe-time" class="probe-time">待检测</span>
+        <label class="auto-probe-switch" title="无客户端零探测；开启后按配置周期探活，断开连接自动复位关闭">
+          <input type="checkbox" id="auto-probe-toggle">
+          <span>Auto Probe</span>
+        </label>
+        <button id="btn-probe-now" class="btn-probe" type="button">Probe Now</button>
+      </div>
+    </div>
+    <div class="topology-canvas" id="topology">
+      <svg class="topo-svg" viewBox="0 0 900 170" preserveAspectRatio="xMidYMid meet" aria-hidden="true">
+        <defs>
+          <marker id="arrow-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+            <path d="M 0 0 L 10 5 L 0 10 z" fill="#3b6ef5"></path>
+          </marker>
+          <marker id="arrow-obs" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+            <path d="M 0 0 L 10 5 L 0 10 z" fill="#1f9d68"></path>
+          </marker>
+        </defs>
+        <line id="edge-ingest" class="flow-line flow-blue" x1="255" y1="85" x2="345" y2="85" marker-end="url(#arrow-data)"></line>
+        <line id="edge-stream" class="flow-line flow-green" x1="555" y1="85" x2="645" y2="85" marker-end="url(#arrow-obs)"></line>
+      </svg>
+      <div class="topo-nodes">
+        <div class="topo-node" id="topo-node-0" data-idx="0">
+          <div class="topo-node-head">
+            <span class="topo-role">SOURCE NODE</span>
+            <span class="topo-dot" id="topo-dot-0"></span>
+          </div>
+          <div class="topo-title" id="topo-title-0">Upstream Feed</div>
+          <div class="topo-meta" id="topo-meta-0">—</div>
+        </div>
+        <div class="topo-node" id="topo-node-1" data-idx="1">
+          <div class="topo-node-head">
+            <span class="topo-role">COMPUTE &amp; LAKE</span>
+            <span class="topo-dot" id="topo-dot-1"></span>
+          </div>
+          <div class="topo-title" id="topo-title-1">Parquet Lake Engine</div>
+          <div class="topo-meta" id="topo-meta-1">—</div>
+        </div>
+        <div class="topo-node" id="topo-node-2" data-idx="2">
+          <div class="topo-node-head">
+            <span class="topo-role">OBSERVER UI</span>
+            <span class="topo-dot" id="topo-dot-2"></span>
+          </div>
+          <div class="topo-title" id="topo-title-2">Read-Only Console</div>
+          <div class="topo-meta" id="topo-meta-2">—</div>
+        </div>
+      </div>
+      <div id="topo-tooltip" class="chart-tooltip" hidden></div>
+    </div>
+  </section>
+
+  <section class="grid-two">
+    <section class="card chart-card">
+      <div class="card-head">
+        <h2>实时入湖吞吐趋势（rows/s）</h2>
+        <span id="chart-summary" class="muted small">—</span>
+      </div>
+      <div class="chart-wrap">
+        <canvas id="throughput-chart" height="190"></canvas>
+        <div id="chart-tooltip" class="chart-tooltip" hidden></div>
+      </div>
+    </section>
+
+    <section class="card logs-card">
+      <div class="card-head">
+        <h2>运行日志尾行与磁盘状态</h2>
+        <span id="disk-summary" class="muted small">—</span>
+      </div>
+      <pre id="logs-box" class="logs-box">等待日志…</pre>
+    </section>
+  </section>
+
+  <section class="card catalog-card">
+    <div class="card-head catalog-head">
+      <div>
+        <h2>Parquet 数据集总账（Dataset Catalog）</h2>
+        <div id="catalog-summary" class="muted small">—</div>
+      </div>
+      <div class="filter-bar" id="catalog-filters">
+        <button class="filter-btn is-active" data-filter="all" type="button">All</button>
+        <button class="filter-btn" data-filter="primary_lake" type="button">Primary</button>
+        <button class="filter-btn" data-filter="alpha_events" type="button">Alpha Events</button>
+        <button class="filter-btn" data-filter="derived" type="button">Derived</button>
+        <button class="filter-btn" data-filter="stale" type="button">Stale</button>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table class="catalog-table">
+        <thead>
+          <tr>
+            <th>Dataset</th>
+            <th>Layer</th>
+            <th>Channel</th>
+            <th class="num">Files</th>
+            <th class="num">Rows</th>
+            <th class="num">Size</th>
+            <th>Date Span</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody id="catalog-tbody">
+          <tr><td colspan="8" class="muted">暂无目录元数据</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+</div>
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

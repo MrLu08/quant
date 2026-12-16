@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/MrLu08/quant/actions/workflows/ci.yml/badge.svg)](https://github.com/MrLu08/quant/actions/workflows/ci.yml)
 
-面向 A 股横截面多因子与行业 ETF 轮动的**纯内存量化研究与数据湖治理框架**。工程架构围绕 **无服务型 Parquet 数据湖 + DuckDB (`:memory:`) + Apache Arrow 零拷贝 + Polars 向量化 + AKQuant 事件驱动撮合** 构建，并附带沉淀后的 AI-Native 投研 Skill 与确定性审计规范。
+面向 A 股横截面多因子与行业 ETF 轮动的**纯内存量化数据工程、因子研究与 LLM + 强类型 GP 自动化挖掘框架**。工程架构围绕 **无服务型 Parquet 数据湖 + DuckDB (`:memory:`) + Apache Arrow 零拷贝 + Polars 向量化 + OpenAI 兼容 SSE 流式上下文工程 + AKQuant 事件驱动撮合** 构建，并附带沉淀后的 AI-Native 投研 Skill 与确定性审计规范。
 
 > **说明**：本仓库为纯粹的方法论、数据治理与策略研究内核展示（不含任何外部行情抓取通道或私有数据）；所有核心功能均配备基于合成数据的离线单元测试，可零外部行情直接复现与验证。
 
@@ -18,23 +18,35 @@ quant/
 │   ├── refresh_catalog.py         #    Parquet Metadata 零拷贝扫描 + 自动断尾（Stale）巡检
 │   └── etf_adj_factor.py          #    ETF 拆分/分红几何再投资后复权计算与跳空清零验收
 │
-├── research/                      # ② 量化研究层（严格四层单向依赖：core ← factors ← strategies，backtest 独立）
+├── research/                      # ② 量化研究与自动化挖掘层（严格单向依赖：core ← factors ← strategies；auto_factor 物理隔离）
 │   ├── core/data_loader.py        #    DuckDB (:memory:) 分区/列裁剪 + Arrow 零拷贝 → Polars 1m 流式聚合
 │   ├── factors/
 │   │   ├── base.py                #    @register_factor 注册表 + 5×MAD 去极值 + FWL 定理行业/规模 OLS 双中性化
 │   │   ├── classic_pv.py          #    A 股日频/分钟聚合量价因子
 │   │   ├── etf_pv.py              #    ETF 动量/历史分位拥挤度 + PIT 成分股自下而上（Bottom-Up）行业因子
+│   │   ├── etf_fundamental.py     #    ETF 非量价（整体法估值 / 资金流 / PIT 财报）因子
 │   │   ├── eval.py                #    ★ 6-Gate 参数化统计内核（T+1 开盘 / 全相位 / 扣费 / IC 衰减 / EMA / 去重）
 │   │   ├── store.py               #    ★ 纯标准库双 JSONL 台账（定义主表 + 证据流水表）+ Python AST 源码对账
 │   │   ├── factors.jsonl          #    因子主表（含 active / watch / rejected 证伪墓碑记录）
 │   │   └── factor_evals.jsonl     #    追加式评测证据流水表
+│   ├── auto_factor/               #    ★ LLM + 研报蒸馏 + 强类型 GP 双向接力自动化因子挖掘引擎（A1 架构）
+│   │   ├── common/                #       panel_loader / pure_eval v2.1 / llm_client (SSE & KV Lock) / trajectory / lookahead_guard
+│   │   └── formula_miner/         #       受限 DSL + AST 语义去重/TEDE 剪枝 + Polars 向量化编译器 + gp/ 强类型进化 + 四规则消融
 │   ├── backtest/akquant_runner.py #    AKQuant NextOpen T+1 撮合 + 股票/ETF 差异化费率 + Buy-N/Hold-M 缓冲带
-│   ├── strategies/                #    股票横截面多因子（stock_multifactor）& 申万行业 ETF 轮动（etf_rotation）
-│   └── configs/                   #    声明式 JSON 实验场景配置
+│   ├── strategies/                #    股票横截面多因子（stock_multifactor）& 申万行业 ETF 五模块轮动（etf_rotation）
+│   └── configs/                   #    声明式 JSON 实验场景配置（含 auto_factor_v1/v2 & ETF 轮动配置）
 │
-├── tests/                         # ③ 离线单测（合成数据全绿验证，覆盖入湖、复权、防前视与 6-Gate）
-├── skills/                        # ④ AI-Native 投研 Skill（单因子审计 / 非单调形态判定 / 时序挖掘规范）
-└── docs/                          # ⑤ 方法论文档（因子闭环指南 & 行业 ETF 轮动策略框架设计）
+├── monitor/                       # ③ 只读可观测性监控台（Flask + 异步 WebSocket + HTTP 自动降级 + --demo）
+│   ├── app.py                     #    严格只读 Flask 服务（GET / /api/status /api/health）与合成预览模式
+│   ├── agent.py                   #    异步 WebSocket 推送与低负载按需探活 Agent（无客户端零探测）
+│   ├── snapshot.py                #    元数据聚合、TCP 轻探活与 --demo 确定性快照生成器
+│   ├── manifest.py                #    纯标准库单趟流式落盘清单去重聚合
+│   ├── config.example.json        #    声明式 3 节点通用拓扑配置模板
+│   └── templates/ · static/       #    前端只读看板、SVG 数据流拓扑、吞吐趋势图与 Catalog 筛选视图
+│
+├── tests/                         # ④ 离线单测（合成数据全绿验证，覆盖入湖、复权、防前视、auto_factor 与监控台）
+├── skills/                        # ⑤ AI-Native 投研 Skill（单因子审计 / 非单调形态判定 / 时序挖掘规范）
+└── docs/                          # ⑥ 方法论与架构文档（auto_factor 契约 / 因子闭环指南 / ETF 轮动设计 / 通用方法论）
 ```
 
 ---
@@ -59,7 +71,17 @@ quant/
 
 ### 3. 精确双中性化与真实交易约束
 - **FWL 定理向量化双中性化**：基于 Frisch-Waugh-Lovell 定理在每日横截面同时剥离 84 个行业哑变量与对数成交额规模代理（`log_amt_ma20`），数值误差与 `numpy.linalg.lstsq` 等价至 `< 1e-14`。
-- **PIT 自下而上行业因子 & 换手缓冲带**：结合申万历史成分股区间聚合微观承接（CLV）因子；回测侧支持 `Buy-N / Hold-M` 缓冲带与差异化费率（ETF 免印花税 + 1% 现金缓冲零拒单）。
+- **PIT 自下而上行业因子 & 五模块 ETF 轮动**：结合申万历史成分股区间聚合微观承接（CLV）与整体法估值/资金流/PIT 财报因子；支持 M1–M5 正交插拔框架、`Buy-N / Hold-M` 缓冲带与四笔外部归因审计。
+
+### 4. LLM + 强类型 GP 双向接力因子挖掘引擎（`research/auto_factor/`）
+- **受限 DSL 与 AST 静态防火墙**：固定白名单字段、26 个严格因果算子与 4 物理量纲规则；基于 AST 实现线性负号穿透规约、生态位去重与 **TEDE 剪枝**（自顶向下剔除冗余子表达式），从语法与静态结构层根除前视泄漏。
+- **LLM ⇄ 强类型 GP 三明治协同架构（Architecture A1）**：`Round 0 研报蒸馏种子 → multi_turn LLM 挖掘 → 温启动强类型 GP 进化 → post_llm_rounds 轮反哺精炼`。通过纯内存对话流前缀锁定保留服务端 **KV Prefix Cache**，配合 OpenAI 兼容 **SSE 流式客户端**、Token 预算熔断与 `trajectory.jsonl` 断点续跑实现零污染上下文工程。
+- **Polars 单趟向量化 `pure_eval` v2.1 与四规则消融基准**：内置中证 1000 PIT 与申万一级 + `log_circ_mv` FWL 双中性化、T+1 防停牌跳行与 IC 衰减半衰期单趟计算；`benchmark.py` 支持对 `RandomGP`、`NaiveLLM` 与 `AutoFactor v2` 执行同预算去重合成与单位算力效率审计。
+
+### 5. 只读可观测性监控台（`monitor/`）
+- **实时推流 + 降级兜底**：基于 `websockets` 的异步 Agent 向前端推送实时入湖吞吐、DuckDB L1–L5 QA 与 Parquet Catalog；连接断开时前端自动降级为 Flask `/api/status` HTTP 轮询与指数退避重连。
+- **零空闲开销与按需探活**：无浏览器连接时零快照采集与零网络探测；末位客户端断开后自动关闭 `Auto Probe`；手动 `Probe Now` 内置冷却防抖。
+- **严格只读与一键 `--demo`**：接口全部限定 `GET`（写请求统一 `405`），声明式 3 节点模板零硬编码端点，支持 `python -m monitor.app --demo` 零依赖本地启动预览。
 
 ---
 
@@ -72,26 +94,34 @@ python -m research.factors.store --check
 python -m research.factors.store --asset cn_stock
 ```
 
-### 2. 安装核心依赖并运行离线单测
+### 2. 一键预览只读监控台（`--demo` 合成模式）
 ```bash
-pip install duckdb polars numpy pandas scipy pyarrow pytest
+pip install flask websockets
+python -m monitor.app --demo
+# 访问 http://127.0.0.1:8050/ 查看数据流拓扑、吞吐趋势与 Parquet 目录账本
+```
+
+### 3. 安装核心依赖并运行离线单测
+```bash
+pip install duckdb polars numpy pandas scipy pyarrow httpx flask websockets pytest
 pytest tests -v
 ```
 
 单元测试覆盖：
-- `tests/test_merge_delta.py`：增量入湖幂等性、历史行不可变、脏包回滚拦截、快照归档
-- `tests/test_refresh_catalog.py`：Parquet 元数据总账扫描、来源追溯与 `stale` 断尾检测
-- `tests/test_etf_adj.py`：ETF 拆分、反向合并折算与现金分红几何后复权计算
-- `tests/test_factor_lookahead.py`：防未来函数篡改注入单测（含股票、ETF、自下而上行业因子与因果 EMA）
-- `tests/test_factor_store.py`：双表一致性、AST 双向对账、T+1 可买入过滤、全相位与扣费统计内核单测
-- `tests/test_etf_rotation.py`：PIT 行业区间过滤、ETF 免印花税费率、历史分位拥挤度扣分与 `Buy-N/Hold-M` 缓冲带
+- `tests/test_merge_delta.py`、`test_refresh_catalog.py`、`test_etf_adj.py`：增量入湖幂等性与回滚、Parquet 元数据总账扫描与 `stale` 检测、ETF 拆分与分红几何后复权
+- `tests/test_factor_lookahead.py`、`test_factor_store.py`、`test_etf_rotation.py`：防未来函数注入、双表与 AST 双向对账、PIT 行业区间与五模块 ETF 轮动回归
+- `tests/test_auto_factor_*.py`（8 个专项套件）：受限 DSL/AST 静态拦截与 Polars 编译、SSE 流式预算熔断与断点续跑、`pure_eval` v2.1 与 IC 半衰期、`pruner` 负号穿透与 TEDE 剪枝、强类型 GP 树操作与 A1 三明治协同、四规则公平消融基准
+- `tests/test_monitor.py`：单趟 manifest 去重聚合、live/demo 快照采集、TCP 轻探活、Flask 只读路由契约（`405` 拒写）与 WebSocket 冷却/空闲自动复位
 
 ---
 
 ## 延伸阅读
 
 - [data_pipeline/README.md](data_pipeline/README.md)：Parquet 数据湖分层契约与 QA 工具说明
+- [monitor/README.md](monitor/README.md)：只读可观测性监控台架构、安全边界与 `--demo` 启动指南
 - [research/README.md](research/README.md)：研究层四层单向依赖与统一预处理口径
+- [docs/auto_factor_design.md](docs/auto_factor_design.md)：LLM + 强类型 GP 双向接力自动化因子挖掘引擎架构契约与 AST/SSE 规范
 - [docs/factor_research_guide.md](docs/factor_research_guide.md)：因子库设计思想与 6-Gate 投研闭环 SOP
 - [docs/etf_strategy_design.md](docs/etf_strategy_design.md)：偏绝对收益行业 ETF 轮动策略框架与消融演进设计
+- [docs/quant_research_methodology.md](docs/quant_research_methodology.md)：通用量化多维轮动与跨层聚合方法论手册
 - [skills/README.md](skills/README.md)：AI-Native 投研 Skill 设计原则与独立审计规范

@@ -24,7 +24,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install duckdb polars numpy pandas scipy pyarrow pytest
+          pip install duckdb polars numpy pandas scipy pyarrow httpx flask websockets pytest
           pip install akquant plotly || true
 
       - name: Stdlib Factor Store & AST Bidirectional Check
@@ -33,7 +33,7 @@ jobs:
 
       - name: Compile Check
         run: |
-          python -m compileall -q data_pipeline research tests
+          python -m compileall -q data_pipeline research monitor tests
 
       - name: Run Offline Unit Tests
         run: |
