@@ -146,7 +146,8 @@ def factor_etf_trend_r2(
     sorted_df = df.sort(["symbol", "dt"])
     syms = sorted_df.get_column("symbol").to_numpy()
     closes = sorted_df.get_column("adj_close").to_numpy().astype(np.float64, copy=False)
-    log_c = np.where(closes > 0, np.log(closes), np.nan)
+    log_c = np.full(len(closes), np.nan, dtype=np.float64)
+    np.log(closes, out=log_c, where=closes > 0)
 
     raw_vals = np.full(len(closes), np.nan, dtype=np.float64)
     if len(syms) > 0:
@@ -226,15 +227,221 @@ def apply_crowding_penalty(
     )
 
 
+def _rolling_corr(
+    x: np.ndarray,
+    y: np.ndarray,
+    window: int = 20,
+    min_samples: int = 15,
+) -> np.ndarray:
+    """对两条对齐序列计算纯因果滚动皮尔逊相关系数。"""
+    n = len(x)
+    res = np.full(n, np.nan, dtype=np.float64)
+    for i in range(min_samples - 1, n):
+        start = max(0, i - window + 1)
+        xw = x[start : i + 1]
+        yw = y[start : i + 1]
+        valid = np.isfinite(xw) & np.isfinite(yw)
+        m = int(valid.sum())
+        if m < min_samples:
+            continue
+        xv = xw[valid]
+        yv = yw[valid]
+        xc = xv - xv.mean()
+        yc = yv - yv.mean()
+        denom = float(np.sqrt(np.dot(xc, xc) * np.dot(yc, yc)))
+        if denom > 1e-12:
+            res[i] = float(np.dot(xc, yc)) / denom
+    return res
+
+
+@register_factor("etf_intraday_vs_on_20d")
+def factor_etf_intraday_vs_on_20d(
+    df: pl.DataFrame,
+    window: int = 20,
+    min_samples: int = 15,
+    eligible_col: str | None = "in_pool",
+) -> pl.DataFrame:
+    """ETF 20日日内与隔夜收益差：mean_20(r_intraday - r_overnight) -> 截面中心化秩。"""
+    out = (
+        df.sort(["symbol", "dt"])
+        .with_columns(pl.col("adj_close").shift(1).over("symbol").alias("_prev_c_idon"))
+        .with_columns(
+            pl.when((pl.col("adj_open") > 0) & (pl.col("adj_close") > 0))
+            .then(pl.col("adj_close") / pl.col("adj_open") - 1.0)
+            .otherwise(None)
+            .alias("_r_id"),
+            pl.when((pl.col("_prev_c_idon") > 0) & (pl.col("adj_open") > 0))
+            .then(pl.col("adj_open") / pl.col("_prev_c_idon") - 1.0)
+            .otherwise(None)
+            .alias("_r_on"),
+        )
+        .with_columns(
+            pl.when(pl.col("_r_id").is_finite() & pl.col("_r_on").is_finite())
+            .then(pl.col("_r_id") - pl.col("_r_on"))
+            .otherwise(None)
+            .alias("_id_on_diff")
+        )
+        .with_columns(
+            pl.col("_id_on_diff")
+            .rolling_mean(window_size=int(window), min_samples=int(min_samples))
+            .over("symbol")
+            .alias("_id_on_raw")
+        )
+    )
+    out = cs_centered_rank(out, col="_id_on_raw", out_col="etf_intraday_vs_on_20d", eligible_col=eligible_col)
+    return out.drop(["_prev_c_idon", "_r_id", "_r_on", "_id_on_diff", "_id_on_raw"])
+
+
+@register_factor("etf_sharpe_20d")
+def factor_etf_sharpe_20d(
+    df: pl.DataFrame,
+    window: int = 20,
+    min_samples: int = 15,
+    eligible_col: str | None = "in_pool",
+) -> pl.DataFrame:
+    """ETF 20日风险调整动量（日均收益 / 日收益标准差）-> 截面中心化秩。"""
+    clean_ret = pl.when(pl.col("ret_1d").is_finite()).then(pl.col("ret_1d").cast(pl.Float64)).otherwise(None)
+    out = (
+        df.sort(["symbol", "dt"])
+        .with_columns(
+            clean_ret.rolling_mean(window_size=int(window), min_samples=int(min_samples)).over("symbol").alias("_m_s20"),
+            clean_ret.rolling_std(window_size=int(window), min_samples=int(min_samples)).over("symbol").alias("_sd_s20"),
+        )
+        .with_columns(
+            pl.when(pl.col("_m_s20").is_finite() & (pl.col("_sd_s20") > 1e-12))
+            .then(pl.col("_m_s20") / pl.col("_sd_s20"))
+            .otherwise(None)
+            .alias("_sharpe_raw")
+        )
+    )
+    out = cs_centered_rank(out, col="_sharpe_raw", out_col="etf_sharpe_20d", eligible_col=eligible_col)
+    return out.drop(["_m_s20", "_sd_s20", "_sharpe_raw"])
+
+
+@register_factor("etf_mom_60d_skip5")
+def factor_etf_mom_60d_skip5(
+    df: pl.DataFrame,
+    long_window: int = 60,
+    skip_window: int = 5,
+    eligible_col: str | None = "in_pool",
+) -> pl.DataFrame:
+    """ETF 60日动量剔除近5日反转：adj_close_{t-skip} / adj_close_{t-long} - 1 -> 截面中心化秩。"""
+    out = (
+        df.sort(["symbol", "dt"])
+        .with_columns(
+            pl.col("adj_close").shift(int(skip_window)).over("symbol").alias("_c_skip"),
+            pl.col("adj_close").shift(int(long_window)).over("symbol").alias("_c_long"),
+        )
+        .with_columns(
+            pl.when((pl.col("_c_skip") > 0) & (pl.col("_c_long") > 0))
+            .then(pl.col("_c_skip") / pl.col("_c_long") - 1.0)
+            .otherwise(None)
+            .alias("_mom_skip_raw")
+        )
+    )
+    out = cs_centered_rank(out, col="_mom_skip_raw", out_col="etf_mom_60d_skip5", eligible_col=eligible_col)
+    return out.drop(["_c_skip", "_c_long", "_mom_skip_raw"])
+
+
+@register_factor("etf_pv_corr_20d")
+def factor_etf_pv_corr_20d(
+    df: pl.DataFrame,
+    window: int = 20,
+    min_samples: int = 15,
+    eligible_col: str | None = "in_pool",
+) -> pl.DataFrame:
+    """ETF 20日价量相关性：corr_20(adj_close, ln(amount)) -> 截面中心化秩。"""
+    sorted_df = df.sort(["symbol", "dt"])
+    syms = sorted_df.get_column("symbol").to_numpy()
+    closes = sorted_df.get_column("adj_close").to_numpy().astype(np.float64, copy=False)
+    amts = sorted_df.get_column("amount").to_numpy().astype(np.float64, copy=False)
+    px_clean = np.where(closes > 0, closes, np.nan)
+    log_amt = np.full(len(amts), np.nan, dtype=np.float64)
+    np.log(amts, out=log_amt, where=amts > 0)
+
+    corrs = np.full(len(closes), np.nan, dtype=np.float64)
+    if len(syms) > 0:
+        boundaries = np.flatnonzero(syms[1:] != syms[:-1]) + 1
+        starts = np.concatenate(([0], boundaries))
+        ends = np.concatenate((boundaries, [len(syms)]))
+        for s, e in zip(starts, ends):
+            corrs[s:e] = _rolling_corr(px_clean[s:e], log_amt[s:e], window=int(window), min_samples=int(min_samples))
+
+    out = sorted_df.with_columns(pl.Series("_pv_corr_raw", corrs))
+    out = cs_centered_rank(out, col="_pv_corr_raw", out_col="etf_pv_corr_20d", eligible_col=eligible_col)
+    return out.drop("_pv_corr_raw")
+
+
+@register_factor("etf_up_vol_ratio_20d")
+def factor_etf_up_vol_ratio_20d(
+    df: pl.DataFrame,
+    window: int = 20,
+    min_samples: int = 15,
+    eligible_col: str | None = "in_pool",
+) -> pl.DataFrame:
+    """ETF 20日上行波动率占比：sum(r^2 | r>0) / sum(r^2) -> 截面中心化秩。"""
+    clean_ret = pl.when(pl.col("ret_1d").is_finite()).then(pl.col("ret_1d").cast(pl.Float64)).otherwise(None)
+    out = (
+        df.sort(["symbol", "dt"])
+        .with_columns(
+            pl.when(clean_ret > 0)
+            .then(clean_ret * clean_ret)
+            .when(clean_ret.is_not_null())
+            .then(0.0)
+            .otherwise(None)
+            .alias("_up_sq"),
+            pl.when(clean_ret.is_not_null()).then(clean_ret * clean_ret).otherwise(None).alias("_tot_sq"),
+        )
+        .with_columns(
+            pl.col("_up_sq").rolling_sum(window_size=int(window), min_samples=int(min_samples)).over("symbol").alias("_up_sum"),
+            pl.col("_tot_sq").rolling_sum(window_size=int(window), min_samples=int(min_samples)).over("symbol").alias("_tot_sum"),
+        )
+        .with_columns(
+            pl.when(pl.col("_up_sum").is_finite() & (pl.col("_tot_sum") > 1e-12))
+            .then(pl.col("_up_sum") / pl.col("_tot_sum"))
+            .otherwise(None)
+            .alias("_up_ratio_raw")
+        )
+    )
+    out = cs_centered_rank(out, col="_up_ratio_raw", out_col="etf_up_vol_ratio_20d", eligible_col=eligible_col)
+    return out.drop(["_up_sq", "_tot_sq", "_up_sum", "_tot_sum", "_up_ratio_raw"])
+
+
+@register_factor("etf_low_vol_60d")
+def factor_etf_low_vol_60d(
+    df: pl.DataFrame,
+    window: int = 60,
+    min_samples: int = 40,
+    eligible_col: str | None = "in_pool",
+) -> pl.DataFrame:
+    """ETF 60日低波动因子：-std_60(ret_1d) -> 截面中心化秩（波动越小得分越高）。"""
+    clean_ret = pl.when(pl.col("ret_1d").is_finite()).then(pl.col("ret_1d").cast(pl.Float64)).otherwise(None)
+    out = df.sort(["symbol", "dt"]).with_columns(
+        (-clean_ret.rolling_std(window_size=int(window), min_samples=int(min_samples)).over("symbol")).alias(
+            "_neg_vol_60"
+        )
+    )
+    out = cs_centered_rank(out, col="_neg_vol_60", out_col="etf_low_vol_60d", eligible_col=eligible_col)
+    return out.drop("_neg_vol_60")
+
+
 def compute_etf_pv_factors(
     df: pl.DataFrame,
     eligible_col: str | None = "in_pool",
 ) -> pl.DataFrame:
-    """按 symbol, dt 排序并纯内存计算全部 3 个 ETF 量价/拥挤度因子。"""
+    """按 symbol, dt 排序并纯内存计算可用的 ETF 量价/拥挤度因子。"""
     out = df.sort(["symbol", "dt"])
     out = factor_etf_mom_continuity(out, eligible_col=eligible_col)
     out = factor_etf_trend_r2(out, eligible_col=eligible_col)
     out = factor_etf_crowd_amt(out, eligible_col=eligible_col)
+    out = factor_etf_sharpe_20d(out, eligible_col=eligible_col)
+    out = factor_etf_mom_60d_skip5(out, eligible_col=eligible_col)
+    out = factor_etf_up_vol_ratio_20d(out, eligible_col=eligible_col)
+    out = factor_etf_low_vol_60d(out, eligible_col=eligible_col)
+    if "adj_open" in out.columns:
+        out = factor_etf_intraday_vs_on_20d(out, eligible_col=eligible_col)
+    if "amount" in out.columns:
+        out = factor_etf_pv_corr_20d(out, eligible_col=eligible_col)
     return out
 
 
@@ -314,6 +521,25 @@ def factor_sec_intraday_clv_20d(
     )
 
 
+@register_factor("sec_leader_spread_20d")
+def factor_sec_leader_spread_20d(
+    df: pl.DataFrame,
+    window: int = 20,
+    min_samples: int = 15,
+    eligible_col: str | None = "in_pool",
+) -> pl.DataFrame:
+    """申万行业内部龙头领涨差因子：成交额加权收益减等权收益的20日均值 -> 截面中心化秩。"""
+    return _rolling_sector_centered_rank(
+        df,
+        src_col="sec_leader_spread",
+        out_col="sec_leader_spread_20d",
+        sign=1.0,
+        window=window,
+        min_samples=min_samples,
+        eligible_col=eligible_col,
+    )
+
+
 def compute_etf_sector_factors(
     df: pl.DataFrame,
     eligible_col: str | None = "in_pool",
@@ -326,4 +552,6 @@ def compute_etf_sector_factors(
         out = factor_sec_down_vol_20d(out, eligible_col=eligible_col)
     if "sec_clv_aw" in out.columns:
         out = factor_sec_intraday_clv_20d(out, eligible_col=eligible_col)
+    if "sec_leader_spread" in out.columns:
+        out = factor_sec_leader_spread_20d(out, eligible_col=eligible_col)
     return out

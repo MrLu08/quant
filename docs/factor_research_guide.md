@@ -1,6 +1,7 @@
-# 因子库与 6-Gate 投研闭环指南
+# Quant Research Lab 因子库与投研闭环指南
 
-> **文档定位**：说明在不落盘因子宽表的前提下，如何管理因子元信息、测试场景配置、6-Gate 体检标准与投研 SOP。  
+> **文档定位**：帮助你在不落盘因子值的前提下，管好因子元信息、测试场景配置、六关体检标准与投研 SOP。  
+> **更新日期**：2026-12-15  
 > **设计原则**：奥卡姆剃刀（纯内存计算 + 纯标准库双 JSONL 台账 + 三层职责分离 + 通用统计内核与对称策略外壳）。
 
 ---
@@ -8,18 +9,18 @@
 ## 1. 一页纸设计思想
 
 ### 1.1 为什么「不落盘因子值，只用 JSONL 存元信息」？
-- **纯内存实时重算**：依托 DuckDB（`:memory:`）+ Polars 列式向量化计算，不落盘因子宽表可彻底避免“复权/清洗口径更新后磁盘里残留过期脏数据”的隐患，保证 `data/raw/` 永远是唯一事实源。
+- **算力够快**：DuckDB + Polars 实测 5.8 年沪深全 A 日频加载约 2 秒、因子计算 + 中性化 + 六关快评约十余秒。不落盘因子宽表，可彻底避免“复权/清洗口径更新后磁盘里残留过期脏数据”的隐患，保证 `data/raw/` 永远是唯一事实源。
 - **真正值钱的是经验与墓碑**：量化研究最容易浪费时间的是“几个月后忘记哪些因子试过、为什么失败、依赖什么数据、跟现有 `active` 因子是不是高度共线”。双 JSONL 台账专门把**因子定义、经济逻辑与所有通过/证伪证据**结构化留档。
 
-### 1.2 奥卡姆剃刀取舍
+### 1.2 参考经典多因子诊断范式的奥卡姆剃刀取舍
 
-| 档位 | 模块 | 落地位置与做法 | 原因 |
+| 档位 | 经典研究对应模块 | 本框架落地位置与做法 | 原因 |
 |---|---|---|---|
-| **核心必做** | 防前瞻泄漏测试 | [tests/test_factor_lookahead.py](../tests/test_factor_lookahead.py)：篡改 `T+1` 以后行情，断言 `T` 日及以前因子、预处理与 EMA 平滑严格不变 | 几十行单测守住底线 |
-| **核心必做** | 6-Gate 因子诊断 | [research/factors/eval.py](../research/factors/eval.py)：`open_to_open`（T+1 开盘买、剔涨停停牌）+ **全相位遍历** + **扣费净超额** + **双口径 IC 衰减** + **现役相关性 Top-3** + **`apply_signal_ema`** | 识别“隔夜假因子”“高换手扣费亏”与 Timing Luck |
-| **核心必做** | 快筛与精细回测分离 | [factor_lab.py](../research/strategies/stock_multifactor/factor_lab.py) 专职六关快筛；[run.py](../research/strategies/stock_multifactor/run.py) 专职多因子组合回测 | 试错秒出结论，减少无效等待 |
-| **延后按需** | 精细基本面与非线性合成 | 真实流通市值/估值/PIT ST、Purged CV + 树模型 | 等 `active` 因子足够丰富后再按需接入 |
-| **现阶段砍掉** | L2 OFI、对称正交、深度学习、重型二次规划优化器 | 不引入 | 复杂度远大于当前阶段收益 |
+| **已吸收（极简高 ROI）** | 第 2、8 讲（防前瞻泄漏） | [tests/test_factor_lookahead.py](../tests/test_factor_lookahead.py)：篡改 `T+1` 以后行情，断言 `T` 日及以前因子、预处理与 EMA 平滑严格不变 | 几十行单测守住底线 |
+| **已吸收（极简高 ROI）** | 第 14–16 讲（因子诊断） | [research/factors/eval.py](../research/factors/eval.py)：`open_to_open`（T+1 开盘买、剔涨停停牌）+ **全相位遍历** + **扣费净超额** + **双口径 IC 衰减** + **现役相关性 Top-3** + **`apply_signal_ema`** | 识别“隔夜假因子”“高换手扣费亏”与 Timing Luck |
+| **已吸收（极简高 ROI）** | 第 27 讲（快筛与精细回测分离） | [factor_lab.py](../research/strategies/stock_multifactor/factor_lab.py) 专职六关快筛；[run.py](../research/strategies/stock_multifactor/run.py) 专职多因子组合回测 | 试错秒出结论，减少无效等待 |
+| **延后按需** | 第 6、10、18–19 讲 | 真实流通市值/估值/PIT ST、Purged CV + LightGBM | 等 `active` 因子 ≥ 8~10 个后再考虑 |
+| **现阶段砍掉** | L2 OFI、对称正交、深度学习、Barra+cvxpy、手写引擎、归因看板 | 不引入 | 复杂度远大于当前阶段收益 |
 
 ---
 
@@ -33,12 +34,13 @@ quant/
 │   ├── core/
 │   │   └── data_loader.py                  # ① 数据层：DuckDB 内存直读 data/raw/*.parquet
 │   ├── factors/                            # ② 共享因子层（股票与 ETF 共用底座）
-│   │   ├── __init__.py                     #    PEP 562 惰性导出（无重型依赖时也能跑 store.py）
+│   │   ├── __init__.py                     #    PEP 562 惰性导出（无 Polars 时也能跑 store.py）
 │   │   ├── base.py                         #    FACTOR_REGISTRY + @register_factor + MAD / FWL OLS / Z-Score
 │   │   ├── classic_pv.py                   #    股票经典量价与分钟聚合因子实现
 │   │   ├── etf_pv.py                       #    ETF 轮动因子实现
+│   │   ├── etf_fundamental.py              #    ETF 非量价（整体法估值 / 资金流 / PIT 财报）因子实现
 │   │   ├── eval.py                         #    ★ 共享参数化统计内核（T+1开盘 / 全相位 / 扣费 / Top-N / 年度 / IC衰减 / EMA平滑）
-│   │   ├── store.py                        #    ★ 双表大管家（纯标准库，零重型算力包依赖）
+│   │   ├── store.py                        #    ★ 双表大管家（纯标准库，跨平台通用）
 │   │   ├── factors.jsonl                   #    [主表] 因子定义、asset_class、公式、依赖与生命周期状态
 │   │   └── factor_evals.jsonl              #    [流水表] append-only 历史评测证据（靠 factor_id 连资产、靠 experiment 连配置）
 │   ├── backtest/
@@ -47,21 +49,25 @@ quant/
 │   │   ├── phase1_v1_clean.json            #    Phase 1 基线全量实验配置（历史扁平格式，向后兼容）
 │   │   ├── stock_eval_hs_a_30m.json        #    沪深全 A 流动性池（日均额 ≥ 3,000 万，T+1 开盘，0.15% 单边）
 │   │   ├── stock_eval_hs_a_100m.json       #    沪深大中盘对照池（日均额 ≥ 1 亿，验证流动性稳健性）
-│   │   └── etf_sw_l1_v1.json               #    申万一级行业 ETF 轮动配置
+│   │   ├── etf_sw_l1_framework_v1.json     #    申万一级行业 ETF 五模块轮动配置
+│   │   ├── etf_eval_sw_l1_24.json          #    ETF 量价因子多频率体检配置
+│   │   └── etf_eval_sw_l1_nonpv.json       #    ETF 非量价因子多频率体检配置
 │   └── strategies/                         # ④ 策略层（股票与 ETF 对称目录）
 │       ├── stock_multifactor/
 │       │   ├── factor_lab.py               #    ★ 股票因子六关体检实验室（全参数 CLI 可覆盖）
 │       │   └── run.py                      #    股票多因子合成 + AKQuant 组合回测
 │       └── etf_rotation/
-│           ├── factor_lab.py               #    ★ ETF 因子多频率体检实验室
-│           └── run.py                      #    ETF 轮动主入口
+│           ├── alpha_model.py              #    M2 Alpha 合成与拥挤刹车
+│           ├── portfolio.py                #    M3 进攻组合 / M4 风控预留 / M5 四笔归因
+│           ├── factor_lab.py               #    ETF 因子多频率相关性体检实验室
+│           └── run.py                      #    ETF 五模块可插拔框架并行回测主入口
 └── tests/
     ├── test_factor_store.py                # 双表一致性、AST 对账、T+1/全相位/扣费/Top-N/ETF 参数化单测
     └── test_factor_lookahead.py            # 防未来函数注入单测（含 apply_signal_ema）
 ```
 
 ### 2.1 `store.py` 职能与 AST 静态扫描
-`store.py` 刻意只用 Python 标准库（不引入 Polars / DuckDB），在无算力包的轻量化环境也能直接运行，只管 5 件事：
+`store.py` 刻意只用 Python 标准库（不引入 Polars / DuckDB），在无算力包的轻量环境下也能运行，只管 5 件事：
 1. **查全景与墓碑**：`format_factor_table()` / `format_factor_detail()`（支持 `--asset` / `--category` / `--search` / `--detail`）；
 2. **安全读写**：`upsert_factor()` 临时文件原子替换；`append_eval()` 严格只追加且拒重；
 3. **一致性校验**：必填字段、枚举值、主键唯一、`factors.jsonl ↔ factor_evals.jsonl` 外键；
@@ -96,16 +102,19 @@ quant/
 ### Step 1：先查账本与墓碑（纯标准库秒查）
 
 ```bash
-python -m research.factors.store --check
-python -m research.factors.store --asset cn_stock --search "波动"
-python -m research.factors.store --detail rev_20d
+python3 -m research.factors.store --check
+python3 -m research.factors.store --asset cn_stock --search "波动"
+python3 -m research.factors.store --detail rev_20d
 ```
 
 ### Step 2：提出公式审阅 → 编码 → 过防泄漏与对账单测
 
 ```bash
-# 检查 AST 对账与全量单测（含 T+1 / 全相位 / 扣费 / EMA 防前视）
-python -m research.factors.store --check
+# 纯标准库检查 AST 对账与台账一致性
+python3 -m research.factors.store --check
+python3 -m unittest discover -s tests -p "test_factor_*.py" -v
+
+# 安装 Polars/DuckDB 后执行全量单测（含 T+1/全相位/扣费/EMA防前视）
 python -m unittest discover -s tests -p "test_factor_*.py" -v
 ```
 
@@ -132,14 +141,14 @@ python -m research.strategies.stock_multifactor.factor_lab \
 python -m research.strategies.stock_multifactor.factor_lab \
   --config research/configs/stock_eval_hs_a_30m.json \
   --factors <candidate_factor> \
-  --export-md outputs/factor_lab/<candidate_factor>.md \
+  --export-md results/factor_lab/<candidate_factor>.md \
   --record-eval
 
 # 通过后运行 AKQuant 精细组合回测（NextOpen / T+1 / Buffer）
 python -m research.strategies.stock_multifactor.run \
   --config research/configs/phase1_v1_clean.json \
-  --export-report outputs/<exp_id>/backtest.html \
-  --export-review outputs/<exp_id>/review_top5.html
+  --export-report results/<exp_id>/backtest.html \
+  --export-review results/<exp_id>/review_top5.html
 ```
 
 ---

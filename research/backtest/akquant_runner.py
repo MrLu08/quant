@@ -337,8 +337,33 @@ def _annual_returns_by_year(daily_ret: pd.Series | None) -> dict[str, float]:
     return out
 
 
-def run_target_weight_backtest(
+def prepare_target_weight_market_data(
     df: pl.DataFrame,
+    active_list: list[str] | None = None,
+) -> pd.DataFrame:
+    """将 Polars 后复权面板一次性转换为末期复权归一化后的 AKQuant 行情表，供多相位回测复用。"""
+    sub = df.filter(pl.col("symbol").is_in(active_list)) if active_list is not None else df
+    panel = sub.select(
+        ["symbol", "dt", "adj_open", "adj_high", "adj_low", "adj_close", "volume", "adj_factor"]
+    ).sort(["dt", "symbol"])
+    last_factor = panel.group_by("symbol").agg(pl.col("adj_factor").last().alias("last_adj_factor"))
+    return (
+        panel.join(last_factor, on="symbol", how="left")
+        .with_columns(
+            pl.col("dt").cast(pl.Datetime("ns")).alias("timestamp"),
+            (pl.col("adj_open") / pl.col("last_adj_factor")).alias("open"),
+            (pl.col("adj_high") / pl.col("last_adj_factor")).alias("high"),
+            (pl.col("adj_low") / pl.col("last_adj_factor")).alias("low"),
+            (pl.col("adj_close") / pl.col("last_adj_factor")).alias("close"),
+        )
+        .select(["timestamp", "symbol", "open", "high", "low", "close", "volume"])
+        .sort(["timestamp", "symbol"])
+        .to_pandas()
+    )
+
+
+def run_target_weight_backtest(
+    df: pl.DataFrame | None,
     target_weights_by_date: dict[date, dict[str, float]],
     initial_cash: float = 1_000_000.0,
     commission_rate: float = 0.0001,
@@ -354,35 +379,20 @@ def run_target_weight_backtest(
     oos_start: str | None = None,
     export_report_path: str | None = None,
     report_title: str = "ETF 轮动策略回测报告",
+    include_daily_returns: bool = False,
+    precomputed_data: pd.DataFrame | None = None,
 ) -> dict[str, Any]:
     """按显式目标权重与 ETF 免印花税费率运行 AKQuant 回测。"""
     active_list = sorted({sym for w in target_weights_by_date.values() for sym in w.keys()})
     if not active_list:
         raise ValueError("target_weights_by_date contains no target symbols.")
 
-    panel = (
-        df.filter(pl.col("symbol").is_in(active_list))
-        .select(["symbol", "dt", "adj_open", "adj_high", "adj_low", "adj_close", "volume", "adj_factor"])
-        .sort(["dt", "symbol"])
-    )
-    last_factor = (
-        panel.group_by("symbol")
-        .agg(pl.col("adj_factor").last().alias("last_adj_factor"))
-    )
-    aq_pd = (
-        panel.join(last_factor, on="symbol", how="left")
-        .with_columns(
-            pl.col("dt").cast(pl.Datetime("ns")).alias("timestamp"),
-            (pl.col("adj_open") / pl.col("last_adj_factor")).alias("open"),
-            (pl.col("adj_high") / pl.col("last_adj_factor")).alias("high"),
-            (pl.col("adj_low") / pl.col("last_adj_factor")).alias("low"),
-            (pl.col("adj_close") / pl.col("last_adj_factor")).alias("close"),
-        )
-        .select(["timestamp", "symbol", "open", "high", "low", "close", "volume"])
-        .sort(["timestamp", "symbol"])
-        .to_pandas()
-    )
-    del panel, last_factor
+    if precomputed_data is not None:
+        aq_pd = precomputed_data[precomputed_data["symbol"].isin(active_list)]
+    else:
+        if df is None:
+            raise ValueError("df must be provided when precomputed_data is None.")
+        aq_pd = prepare_target_weight_market_data(df, active_list=active_list)
 
     strat = TargetWeightStrategy()
     strat._weights_by_date = target_weights_by_date
@@ -430,7 +440,7 @@ def run_target_weight_backtest(
         )
         exported_files["report"] = str(report_path)
 
-    return {
+    out: dict[str, Any] = {
         "active_symbols_count": len(active_list),
         "rebalance_dates_count": len(target_weights_by_date),
         "orders_count": int(len(res.orders_df)) if getattr(res, "orders_df", None) is not None else 0,
@@ -458,3 +468,10 @@ def run_target_weight_backtest(
         "top_reject_reasons": top_rejects,
         "exported_files": exported_files,
     }
+    if include_daily_returns:
+        out["daily_returns"] = (
+            {pd.Timestamp(dt).date(): float(val) for dt, val in daily_ret.dropna().items()}
+            if daily_ret is not None
+            else {}
+        )
+    return out

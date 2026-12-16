@@ -42,20 +42,30 @@
     }
   },
   "factors": [
+    "sec_intraday_clv_20d",
+    "etf_crowd_amt",
+    "etf_sharpe_20d",
     "etf_mom_continuity",
     "etf_trend_r2",
-    "etf_crowd_amt",
     "sec_breadth_20d",
-    "sec_down_vol_20d",
-    "sec_intraday_clv_20d"
+    "sec_leader_spread_20d",
+    "etf_intraday_vs_on_20d",
+    "etf_mom_60d_skip5",
+    "etf_pv_corr_20d",
+    "etf_up_vol_ratio_20d"
   ],
   "factor_directions": {
+    "sec_intraday_clv_20d": 1.0,
+    "etf_crowd_amt": -1.0,
+    "etf_sharpe_20d": 1.0,
     "etf_mom_continuity": 1.0,
     "etf_trend_r2": 1.0,
-    "etf_crowd_amt": -1.0,
     "sec_breadth_20d": 1.0,
-    "sec_down_vol_20d": 1.0,
-    "sec_intraday_clv_20d": 1.0
+    "sec_leader_spread_20d": 1.0,
+    "etf_intraday_vs_on_20d": 1.0,
+    "etf_mom_60d_skip5": 1.0,
+    "etf_pv_corr_20d": 1.0,
+    "etf_up_vol_ratio_20d": 1.0
   },
   "eval": {
     "eligible_col": "in_pool",

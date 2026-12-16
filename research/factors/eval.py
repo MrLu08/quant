@@ -311,6 +311,7 @@ def _aggregate_phase_metrics(phase_dicts: list[dict[str, Any]], n_quantiles: int
             "best_phase_net_long_ex": 0.0,
             "phase_net_long_ex_std": 0.0,
             "worst_phase_top_n_net_ex": 0.0,
+            "worst_phase_rank_ic": 0.0,
         }
 
     scalar_keys = [k for k in phase_dicts[0].keys() if k != "quantiles_ann_ret"]
@@ -328,11 +329,13 @@ def _aggregate_phase_metrics(phase_dicts: list[dict[str, Any]], n_quantiles: int
 
     net_vals = [float(d["net_long_excess_ann_ret"]) for d in phase_dicts]
     tn_net_vals = [float(d["top_n_net_excess_ann_ret"]) for d in phase_dicts]
+    ric_vals = [float(d["mean_rank_ic"]) for d in phase_dicts]
     agg["n_phases"] = len(phase_dicts)
     agg["worst_phase_net_long_ex"] = float(np.min(net_vals))
     agg["best_phase_net_long_ex"] = float(np.max(net_vals))
     agg["phase_net_long_ex_std"] = float(np.std(net_vals, ddof=1)) if len(net_vals) > 1 else 0.0
     agg["worst_phase_top_n_net_ex"] = float(np.min(tn_net_vals))
+    agg["worst_phase_rank_ic"] = float(np.min(ric_vals))
     return agg
 
 

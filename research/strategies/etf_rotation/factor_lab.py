@@ -22,6 +22,7 @@ from typing import Any, Sequence
 
 import polars as pl
 
+import research.factors.etf_fundamental  # noqa: F401
 import research.factors.etf_pv  # noqa: F401
 from research.core import QuantDataLoader
 from research.factors import (
@@ -61,17 +62,33 @@ def _resolve_etf_registry(target_factors: Sequence[str], meta_map: dict[str, dic
             raise KeyError(f"Factor {fname!r} is not registered in FACTOR_REGISTRY")
 
 
+_NONPV_DEPS = frozenset(
+    {"raw/fund_flow_daily", "raw/valuation_daily", "raw/financial_indicator", "raw/financial_balance"}
+)
+
+
 def _needs_sector_bottom_up(target_factors: Sequence[str], meta_map: dict[str, dict[str, Any]]) -> tuple[bool, bool]:
     need_sector = False
     need_min_k = False
     for fname in target_factors:
         meta = meta_map.get(fname) or {}
         deps = set(meta.get("data_deps") or [])
-        if meta.get("paradigm") == "bottom_up_sector" or "raw/sw_clf_hist" in deps:
-            need_sector = True
         if "raw/min_k" in deps:
             need_min_k = True
+            need_sector = True
+        elif "raw/stock_adj_factor" in deps or (
+            ("raw/sw_clf_hist" in deps or meta.get("paradigm") == "bottom_up_sector") and not (deps & _NONPV_DEPS)
+        ):
+            need_sector = True
     return need_sector, need_min_k
+
+
+def _needs_sector_nonpv(target_factors: Sequence[str], meta_map: dict[str, dict[str, Any]]) -> bool:
+    for fname in target_factors:
+        deps = set((meta_map.get(fname) or {}).get("data_deps") or [])
+        if deps & _NONPV_DEPS:
+            return True
+    return False
 
 
 def _normalize_etf_eval_config(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -185,6 +202,22 @@ def run_etf_factor_lab(
         timings["2_load_sector_s"] = round(time.perf_counter() - t0, 3)
     else:
         timings["2_load_sector_s"] = 0.0
+
+    # 2b. 按需加载 PIT 申万一级非量价聚合特征（资金流 / 整体法估值 / PIT 财报）
+    t0 = time.perf_counter()
+    if _needs_sector_nonpv(target_factors, meta_map):
+        nonpv_df = loader.load_sw_l1_nonpv_daily(
+            sector_to_etf=sector_to_etf,
+            start_date=norm["start_date"],
+            end_date=norm["end_date"],
+            markets=tuple(norm["markets"]),
+            warmup_days=norm["sector_warmup_days"],
+        )
+        panel = panel.join(nonpv_df, on=["symbol", "dt"], how="left")
+        del nonpv_df
+        timings["2b_load_nonpv_s"] = round(time.perf_counter() - t0, 3)
+    else:
+        timings["2b_load_nonpv_s"] = 0.0
 
     # 3. 计算全部候选因子并构造已对齐方向的评估列
     t0 = time.perf_counter()
@@ -471,8 +504,8 @@ def _print_etf_lab_report(res: dict[str, Any]) -> None:
         print(f"  {fname:<21} | IS  o2o=[{is_o2o}] | c2c=[{is_c2c}]")
         print(f"  {'':<21} | OOS o2o=[{oos_o2o}]")
 
-    # Table 3: Year-by-Year Breakdown (10d & 20d)
-    ref_horizons = [hk for hk in ("10d", "20d") if hk in em["horizons"]] or em["horizons"][:1]
+    # Table 3: Year-by-Year Breakdown (5d, 10d & 20d)
+    ref_horizons = [hk for hk in ("5d", "10d", "20d") if hk in em["horizons"]] or em["horizons"][:1]
     print(f"\n--- [Table 3] 分年度稳健性拆解 (检验 2022/2024 电风扇市, 口径={','.join(ref_horizons)}) ---")
     for hk in ref_horizons:
         print(f"  [{hk} 全相位均值]")

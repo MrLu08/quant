@@ -6,12 +6,14 @@
 
 from __future__ import annotations
 
+import time
 from datetime import date, timedelta
 import os
 from pathlib import Path
 from typing import Sequence
 
 import duckdb
+import numpy as np
 import polars as pl
 
 
@@ -446,42 +448,23 @@ class QuantDataLoader:
             ).alias("tradable"),
         )
 
-    def load_sw_l1_bottom_up_daily(
+    def _build_sw_pit_cte(
         self,
         sector_to_etf: dict[str, str],
-        start_date: str,
-        end_date: str,
         markets: Sequence[str] = ("SH", "SZ"),
-        warmup_days: int = 90,
-        exclude_0930: bool = True,
-        include_intraday_min: bool = True,
-    ) -> pl.DataFrame:
-        """纯内存流式聚合申万一级成分股日线/分钟线至 24 个目标行业并映射至代表 ETF。
-
-        严格使用 `raw/sw_clf_hist` 点位区间 `[start_dt, next_start_dt)` 还原历史每日行业归属，
-        并用 SH/SZ 股票代码前缀过滤以防指数/ETF 代码碰撞；不使用 2026 静态 `stock_directory`。
-        """
-        if not sector_to_etf:
-            raise ValueError("sector_to_etf must not be empty")
-
-        start_dt = date.fromisoformat(start_date)
-        end_dt = date.fromisoformat(end_date)
-        load_start = max(date(2020, 1, 2), start_dt - timedelta(days=int(warmup_days)))
-        years = list(range(load_start.year, end_dt.year + 1))
-
-        day_files = self._parquet_list("day_k", years)
-        adj_years = [y for y in years if y >= ADJ_START_DATE.year]
-        adj_files = self._parquet_list("stock_adj_factor", adj_years) if adj_years else []
-
+        code_col_expr: str = "code",
+        market_col_expr: str = "market",
+    ) -> tuple[str, str]:
+        """构造申万一级 PIT 区间 `[start_dt, next_start_dt)` SQL CTE 与 A 股代码前缀过滤条件。"""
         sw_hist_glob = str(self.data_root / "sw_clf_hist" / "*.parquet")
         sw_comp_glob = str(self.data_root / "sw_l1_components" / "*.parquet")
         sector_sql = ", ".join(f"'{s}'" for s in sorted(sector_to_etf.keys()))
 
         prefix_clauses: list[str] = []
         if "SH" in markets:
-            prefix_clauses.append("(market = 'SH' AND substr(code, 1, 2) IN ('60', '68'))")
+            prefix_clauses.append(f"({market_col_expr} = 'SH' AND substr({code_col_expr}, 1, 2) IN ('60', '68'))")
         if "SZ" in markets:
-            prefix_clauses.append("(market = 'SZ' AND substr(code, 1, 2) IN ('00', '30'))")
+            prefix_clauses.append(f"({market_col_expr} = 'SZ' AND substr({code_col_expr}, 1, 2) IN ('00', '30'))")
         if not prefix_clauses:
             raise ValueError(f"Unsupported markets={markets} for A-share sector aggregation")
         stock_filter_sql = "(" + " OR ".join(prefix_clauses) + ")"
@@ -542,6 +525,36 @@ class QuantDataLoader:
             WHERE pm.sw_l1_name IN ({sector_sql})
         )
         """
+        return pit_cte, stock_filter_sql
+
+    def load_sw_l1_bottom_up_daily(
+        self,
+        sector_to_etf: dict[str, str],
+        start_date: str,
+        end_date: str,
+        markets: Sequence[str] = ("SH", "SZ"),
+        warmup_days: int = 90,
+        exclude_0930: bool = True,
+        include_intraday_min: bool = True,
+    ) -> pl.DataFrame:
+        """纯内存流式聚合申万一级成分股日线/分钟线至 24 个目标行业并映射至代表 ETF。
+
+        严格使用 `raw/sw_clf_hist` 点位区间 `[start_dt, next_start_dt)` 还原历史每日行业归属，
+        并用 SH/SZ 股票代码前缀过滤以防指数/ETF 代码碰撞；不使用 2026 静态 `stock_directory`。
+        """
+        if not sector_to_etf:
+            raise ValueError("sector_to_etf must not be empty")
+
+        start_dt = date.fromisoformat(start_date)
+        end_dt = date.fromisoformat(end_date)
+        load_start = max(date(2020, 1, 2), start_dt - timedelta(days=int(warmup_days)))
+        years = list(range(load_start.year, end_dt.year + 1))
+
+        day_files = self._parquet_list("day_k", years)
+        adj_years = [y for y in years if y >= ADJ_START_DATE.year]
+        adj_files = self._parquet_list("stock_adj_factor", adj_years) if adj_years else []
+
+        pit_cte, stock_filter_sql = self._build_sw_pit_cte(sector_to_etf, markets=markets)
 
         adj_cte = (
             f"""
@@ -604,6 +617,7 @@ class QuantDataLoader:
                 amount,
                 clv,
                 adj_close,
+                LAG(adj_close) OVER (PARTITION BY symbol ORDER BY dt) AS prev_adj_close,
                 AVG(adj_close) OVER (
                     PARTITION BY symbol ORDER BY dt ROWS BETWEEN 19 PRECEDING AND CURRENT ROW
                 ) AS ma20,
@@ -611,6 +625,23 @@ class QuantDataLoader:
                     PARTITION BY symbol ORDER BY dt ROWS BETWEEN 19 PRECEDING AND CURRENT ROW
                 ) AS cnt_ma20
             FROM stock_daily
+        ),
+        stock_feat AS (
+            SELECT
+                sw_l1_name,
+                dt,
+                amount,
+                clv,
+                adj_close,
+                ma20,
+                cnt_ma20,
+                CASE
+                    WHEN prev_adj_close > 0 AND adj_close > 0
+                         AND ABS(adj_close / prev_adj_close - 1.0) <= 0.35
+                    THEN adj_close / prev_adj_close - 1.0
+                    ELSE NULL
+                END AS ret_1d
+            FROM stock_ma
         )
         SELECT
             sw_l1_name,
@@ -624,8 +655,11 @@ class QuantDataLoader:
                 END
             ) AS sec_breadth_above_ma20,
             SUM(CASE WHEN clv IS NOT NULL THEN clv * amount ELSE 0.0 END)
-                / NULLIF(SUM(CASE WHEN clv IS NOT NULL THEN amount ELSE 0.0 END), 0.0) AS sec_clv_aw
-        FROM stock_ma
+                / NULLIF(SUM(CASE WHEN clv IS NOT NULL THEN amount ELSE 0.0 END), 0.0) AS sec_clv_aw,
+            SUM(CASE WHEN ret_1d IS NOT NULL THEN ret_1d * amount ELSE 0.0 END)
+                / NULLIF(SUM(CASE WHEN ret_1d IS NOT NULL THEN amount ELSE 0.0 END), 0.0)
+                - AVG(ret_1d) AS sec_leader_spread
+        FROM stock_feat
         GROUP BY sw_l1_name, dt
         """
 
@@ -721,6 +755,326 @@ class QuantDataLoader:
             flush=True,
         )
         return out
+
+    def load_sw_l1_nonpv_daily(
+        self,
+        sector_to_etf: dict[str, str],
+        start_date: str,
+        end_date: str,
+        markets: Sequence[str] = ("SH", "SZ"),
+        warmup_days: int = 90,
+    ) -> pl.DataFrame:
+        """纯内存聚合申万一级非量价日频行业特征（资金流 / 整体法估值 / PIT 公告日财报），映射至代表 ETF。
+
+        关键防漏口径：
+        1. `raw/valuation_daily.is_st == 0 AND tradestatus == 1` 实现历史 PIT 剔 ST 与停牌；
+        2. 流通市值 `circ_mv = day_k.amount / (valuation_daily.turn / 100.0)`；
+        3. 行业估值用整体法 `BP` 与 `EP`（含亏损股负贡献，单股 1/PE 截断 [-2, 2]）；
+        4. `financial_indicator` / `financial_balance` 严格经 `build_pit_financial_snapshots` 按公告日递增演化后再 `join_asof`，杜绝 `if_adjusted` 历史重述前视泄漏。
+        """
+        if not sector_to_etf:
+            raise ValueError("sector_to_etf must not be empty")
+
+        t0 = time.perf_counter()
+        start_dt = date.fromisoformat(start_date)
+        end_dt = date.fromisoformat(end_date)
+        load_start = max(ADJ_START_DATE, start_dt - timedelta(days=int(warmup_days)))
+        years = list(range(load_start.year, end_dt.year + 1))
+
+        day_files = self._parquet_list("day_k", years)
+        val_glob = str(self.data_root / "valuation_daily" / "*.parquet")
+        ff_glob = str(self.data_root / "fund_flow_daily" / "*.parquet")
+        fin_ind_glob = str(self.data_root / "financial_indicator" / "*.parquet")
+        fin_bal_glob = str(self.data_root / "financial_balance" / "*.parquet")
+
+        pit_cte, stock_filter_sql = self._build_sw_pit_cte(sector_to_etf, markets=markets)
+        _, val_filter_sql = self._build_sw_pit_cte(
+            sector_to_etf,
+            markets=markets,
+            code_col_expr="substr(v.symbol, 1, 6)",
+            market_col_expr="substr(v.symbol, 8, 2)",
+        )
+
+        daily_sec_sql = f"""
+        {pit_cte},
+        raw_day AS (
+            SELECT
+                code,
+                code || '.' || market AS symbol,
+                CAST(date AS DATE) AS dt,
+                CAST(amount AS DOUBLE) AS amount
+            FROM read_parquet({day_files!r})
+            WHERE {stock_filter_sql}
+              AND CAST(date AS DATE) BETWEEN DATE '{load_start.isoformat()}' AND DATE '{end_dt.isoformat()}'
+              AND volume > 0
+              AND amount > 0
+              AND close > 0
+        ),
+        val AS (
+            SELECT
+                symbol,
+                CAST(date AS DATE) AS dt,
+                CAST(pe_ttm AS DOUBLE) AS pe_ttm,
+                CAST(pb_mrq AS DOUBLE) AS pb_mrq,
+                CAST(ps_ttm AS DOUBLE) AS ps_ttm,
+                CAST(turn AS DOUBLE) AS turn
+            FROM read_parquet('{val_glob}')
+            WHERE CAST(date AS DATE) BETWEEN DATE '{load_start.isoformat()}' AND DATE '{end_dt.isoformat()}'
+              AND is_st = 0
+              AND tradestatus = 1
+        ),
+        ff AS (
+            SELECT
+                symbol,
+                CAST(date AS DATE) AS dt,
+                CAST(net_value AS DOUBLE) AS net_value
+            FROM read_parquet('{ff_glob}')
+            WHERE CAST(date AS DATE) BETWEEN DATE '{load_start.isoformat()}' AND DATE '{end_dt.isoformat()}'
+        ),
+        joined AS (
+            SELECT
+                p.sw_l1_name,
+                d.dt,
+                d.amount,
+                ff.net_value,
+                v.pe_ttm,
+                v.pb_mrq,
+                v.ps_ttm,
+                CASE
+                    WHEN v.turn IS NOT NULL AND v.turn > 1e-4 AND d.amount > 0
+                    THEN d.amount / (v.turn / 100.0)
+                    ELSE NULL
+                END AS circ_mv
+            FROM raw_day d
+            INNER JOIN pit_intervals p
+                ON d.code = p.code AND d.dt >= p.start_dt AND d.dt < p.next_start_dt
+            INNER JOIN val v
+                ON d.symbol = v.symbol AND d.dt = v.dt
+            LEFT JOIN ff
+                ON d.symbol = ff.symbol AND d.dt = ff.dt
+        )
+        SELECT
+            sw_l1_name,
+            dt,
+            COUNT(*) AS sec_nonpv_n_stocks,
+            SUM(CASE WHEN net_value IS NOT NULL THEN net_value ELSE 0.0 END)
+                / NULLIF(SUM(CASE WHEN net_value IS NOT NULL THEN amount ELSE 0.0 END), 0.0) AS sec_ff_net_ratio,
+            SUM(CASE WHEN circ_mv IS NOT NULL AND pb_mrq IS NOT NULL AND pb_mrq > 1e-4 THEN circ_mv / pb_mrq ELSE 0.0 END)
+                / NULLIF(SUM(CASE WHEN circ_mv IS NOT NULL AND pb_mrq IS NOT NULL AND pb_mrq > 1e-4 THEN circ_mv ELSE 0.0 END), 0.0) AS sec_bp_agg,
+            SUM(CASE WHEN circ_mv IS NOT NULL AND pe_ttm IS NOT NULL AND ABS(pe_ttm) > 1e-4 THEN circ_mv * GREATEST(-2.0, LEAST(2.0, 1.0 / pe_ttm)) ELSE 0.0 END)
+                / NULLIF(SUM(CASE WHEN circ_mv IS NOT NULL AND pe_ttm IS NOT NULL AND ABS(pe_ttm) > 1e-4 THEN circ_mv ELSE 0.0 END), 0.0) AS sec_ep_agg,
+            SUM(CASE WHEN circ_mv IS NOT NULL AND ps_ttm IS NOT NULL AND ps_ttm > 1e-4 THEN circ_mv / ps_ttm ELSE 0.0 END)
+                / NULLIF(SUM(CASE WHEN circ_mv IS NOT NULL AND ps_ttm IS NOT NULL AND ps_ttm > 1e-4 THEN circ_mv ELSE 0.0 END), 0.0) AS sec_sp_agg,
+            SUM(CASE WHEN circ_mv IS NOT NULL AND circ_mv > 0 AND amount > 0 THEN amount ELSE 0.0 END)
+                / NULLIF(SUM(CASE WHEN circ_mv IS NOT NULL AND circ_mv > 0 AND amount > 0 THEN circ_mv ELSE 0.0 END), 0.0) AS sec_turn_agg
+        FROM joined
+        GROUP BY sw_l1_name, dt
+        """
+
+        stock_keys_sql = f"""
+        {pit_cte}
+        SELECT
+            v.symbol,
+            CAST(v.date AS DATE) AS dt,
+            p.sw_l1_name
+        FROM read_parquet('{val_glob}') v
+        INNER JOIN pit_intervals p
+            ON substr(v.symbol, 1, 6) = p.code
+           AND CAST(v.date AS DATE) >= p.start_dt
+           AND CAST(v.date AS DATE) < p.next_start_dt
+        WHERE {val_filter_sql}
+          AND CAST(v.date AS DATE) BETWEEN DATE '{load_start.isoformat()}' AND DATE '{end_dt.isoformat()}'
+          AND v.is_st = 0
+          AND v.tradestatus = 1
+        """
+
+        fin_ind_sql = f"""
+        SELECT
+            symbol,
+            date,
+            end_date,
+            if_adjusted,
+            CAST(np_parent_company_ownersTTM AS DOUBLE) AS np_parent_company_ownersTTM
+        FROM read_parquet('{fin_ind_glob}')
+        WHERE CAST(date AS DATE) <= DATE '{end_dt.isoformat()}'
+          AND np_parent_company_ownersTTM IS NOT NULL
+        """
+
+        fin_bal_sql = f"""
+        SELECT
+            symbol,
+            date,
+            end_date,
+            if_adjusted,
+            CAST(equity_parent_company AS DOUBLE) AS equity_parent_company
+        FROM read_parquet('{fin_bal_glob}')
+        WHERE CAST(date AS DATE) <= DATE '{end_dt.isoformat()}'
+          AND equity_parent_company IS NOT NULL
+          AND equity_parent_company > 0
+        """
+
+        con = self._connect()
+        try:
+            daily_sec = pl.from_arrow(con.sql(daily_sec_sql).to_arrow_table())
+            stock_keys = pl.from_arrow(con.sql(stock_keys_sql).to_arrow_table())
+            raw_ind = pl.from_arrow(con.sql(fin_ind_sql).to_arrow_table())
+            raw_bal = pl.from_arrow(con.sql(fin_bal_sql).to_arrow_table())
+        finally:
+            con.close()
+
+        pit_ind = build_pit_financial_snapshots(raw_ind, value_col="np_parent_company_ownersTTM")
+        pit_bal = build_pit_financial_snapshots(raw_bal, value_col="equity_parent_company").rename(
+            {"effective_dt": "effective_dt_bal", "end_dt": "end_dt_bal"}
+        )
+        del raw_ind, raw_bal
+
+        sk_sorted = stock_keys.sort("dt")
+        sk_ind = sk_sorted.join_asof(
+            pit_ind.sort("effective_dt"),
+            left_on="dt",
+            right_on="effective_dt",
+            by="symbol",
+            strategy="backward",
+        )
+        sk_both = sk_ind.join_asof(
+            pit_bal.sort("effective_dt_bal"),
+            left_on="dt",
+            right_on="effective_dt_bal",
+            by="symbol",
+            strategy="backward",
+        )
+        del stock_keys, sk_sorted, sk_ind, pit_ind, pit_bal
+
+        fin_sec = (
+            sk_both.filter(
+                pl.col("np_parent_company_ownersTTM").is_finite()
+                & pl.col("equity_parent_company").is_finite()
+                & (pl.col("equity_parent_company") > 0.0)
+                & (pl.col("end_dt") == pl.col("end_dt_bal"))
+            )
+            .group_by(["sw_l1_name", "dt"])
+            .agg(
+                pl.len().alias("fin_n_stocks"),
+                pl.col("np_parent_company_ownersTTM").sum().alias("_sum_np"),
+                pl.col("equity_parent_company").sum().alias("_sum_eq"),
+            )
+        )
+        del sk_both
+
+        sec_df = (
+            daily_sec.join(fin_sec, on=["sw_l1_name", "dt"], how="left")
+            .with_columns(
+                pl.when(
+                    pl.col("fin_n_stocks").is_not_null()
+                    & (
+                        pl.col("fin_n_stocks")
+                        >= pl.max_horizontal(
+                            pl.lit(3),
+                            (pl.col("sec_nonpv_n_stocks").cast(pl.Float64) * 0.30).ceil().cast(pl.Int64),
+                        )
+                    )
+                    & (pl.col("_sum_eq") > 0.0)
+                )
+                .then(pl.col("_sum_np") / pl.col("_sum_eq"))
+                .otherwise(None)
+                .alias("sec_roe_ttm_agg")
+            )
+            .drop(["_sum_np", "_sum_eq"])
+        )
+
+        out = (
+            sec_df.with_columns(
+                pl.col("sw_l1_name")
+                .replace_strict(sector_to_etf, default=None, return_dtype=pl.Utf8)
+                .alias("symbol")
+            )
+            .filter(pl.col("symbol").is_not_null())
+            .drop("sw_l1_name")
+            .sort(["symbol", "dt"])
+        )
+
+        sub_audit = out.filter(pl.col("dt") >= start_dt)
+        n_syms = out.select("symbol").n_unique() if out.height else 0
+        avg_n = float(sub_audit.select("sec_nonpv_n_stocks").mean().item() or 0.0) if sub_audit.height else 0.0
+        cov_ff = float(sub_audit.select(pl.col("sec_ff_net_ratio").is_finite().mean()).item() or 0.0) if sub_audit.height else 0.0
+        cov_bp = float(sub_audit.select(pl.col("sec_bp_agg").is_finite().mean()).item() or 0.0) if sub_audit.height else 0.0
+        cov_ep = float(sub_audit.select(pl.col("sec_ep_agg").is_finite().mean()).item() or 0.0) if sub_audit.height else 0.0
+        cov_sp = float(sub_audit.select(pl.col("sec_sp_agg").is_finite().mean()).item() or 0.0) if sub_audit.height else 0.0
+        cov_turn = float(sub_audit.select(pl.col("sec_turn_agg").is_finite().mean()).item() or 0.0) if sub_audit.height else 0.0
+        cov_roe = float(sub_audit.select(pl.col("sec_roe_ttm_agg").is_finite().mean()).item() or 0.0) if sub_audit.height else 0.0
+        el_s = round(time.perf_counter() - t0, 3)
+        print(
+            f"[NonPvAudit] rows={out.height:,} | sectors={n_syms} | avg_non_st={avg_n:.1f} | "
+            f"cov(ff={cov_ff*100:.1f}%, bp={cov_bp*100:.1f}%, ep={cov_ep*100:.1f}%, "
+            f"sp={cov_sp*100:.1f}%, turn={cov_turn*100:.1f}%, roe={cov_roe*100:.1f}%) | "
+            f"elapsed={el_s:.3f}s",
+            flush=True,
+        )
+        return out
+
+
+def build_pit_financial_snapshots(
+    fin_df: pl.DataFrame,
+    value_col: str,
+) -> pl.DataFrame:
+    """将含 `if_adjusted` 重述记录的财报表按公告日严格递增演化为无前视快照序列。
+
+    关键防漏：按 `(symbol, ann_dt, end_dt, if_adjusted)` 排序，仅当新记录的 `(end_dt, ann_dt, if_adjusted)`
+    严格大于截至当日已见最佳键时才在 `effective_dt = ann_dt` 更新状态。
+    """
+    schema = {"symbol": pl.Utf8, "effective_dt": pl.Date, "end_dt": pl.Date, value_col: pl.Float64}
+    if fin_df.height == 0:
+        return pl.DataFrame(schema=schema)
+
+    ann_expr = (
+        pl.col("date")
+        if fin_df.schema.get("date") == pl.Date
+        else pl.col("date").cast(pl.Utf8).str.slice(0, 10).str.to_date("%Y-%m-%d")
+    )
+    end_expr = (
+        pl.col("end_date")
+        if fin_df.schema.get("end_date") == pl.Date
+        else pl.col("end_date").cast(pl.Utf8).str.slice(0, 10).str.to_date("%Y-%m-%d")
+    )
+    work = (
+        fin_df.with_columns(
+            pl.col("symbol").cast(pl.Utf8),
+            ann_expr.alias("_ann_dt"),
+            end_expr.alias("_end_dt"),
+            pl.col("if_adjusted").fill_null(0).cast(pl.Int64).alias("_if_adj"),
+            pl.col(value_col).cast(pl.Float64).alias("_val"),
+        )
+        .filter(
+            pl.col("symbol").is_not_null()
+            & pl.col("_ann_dt").is_not_null()
+            & pl.col("_end_dt").is_not_null()
+            & pl.col("_val").is_finite()
+        )
+        .sort(["symbol", "_ann_dt", "_end_dt", "_if_adj"])
+    )
+    if work.height == 0:
+        return pl.DataFrame(schema=schema)
+
+    out_rows: list[tuple[str, date, date, float]] = []
+    cur_sym: str | None = None
+    best_key: tuple[date, date, int] | None = None
+
+    for sym, ann_dt, end_dt, if_adj, val in work.select(
+        ["symbol", "_ann_dt", "_end_dt", "_if_adj", "_val"]
+    ).iter_rows():
+        if sym != cur_sym:
+            cur_sym = sym
+            best_key = None
+        cand_key = (end_dt, ann_dt, int(if_adj))
+        if best_key is None or cand_key > best_key:
+            best_key = cand_key
+            rec = (sym, ann_dt, end_dt, float(val))
+            if out_rows and out_rows[-1][0] == sym and out_rows[-1][1] == ann_dt:
+                out_rows[-1] = rec
+            else:
+                out_rows.append(rec)
+
+    return pl.DataFrame(out_rows, schema=schema, orient="row").sort(["symbol", "effective_dt"])
 
 
 def mark_completed_month_ends(
