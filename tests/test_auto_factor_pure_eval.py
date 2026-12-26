@@ -15,10 +15,10 @@ if str(REPO_ROOT) not in sys.path:
 
 
 class TestAutoFactorPureEvalStdlib(unittest.TestCase):
-    """纯标准库配置契约校验（无 Polars 环境亦可运行）。"""
+    """纯标准库配置契约校验（跨平台通用）。"""
 
-    def test_v2_config_schema(self) -> None:
-        cfg_path = REPO_ROOT / "research" / "configs" / "auto_factor_v2.json"
+    def test_v3_unified_config_schema(self) -> None:
+        cfg_path = REPO_ROOT / "research" / "configs" / "auto_factor_v3_unified.json"
         self.assertTrue(cfg_path.exists())
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
 
@@ -28,6 +28,11 @@ class TestAutoFactorPureEvalStdlib(unittest.TestCase):
         self.assertTrue(cfg["universe"]["use_pit_st"])
         self.assertTrue(cfg["universe"]["load_sw_l1"])
         self.assertTrue(cfg["universe"]["load_valuation_daily"])
+        self.assertTrue(cfg["universe"]["load_fund_flow_daily"])
+        self.assertTrue(cfg["universe"]["load_min_k"])
+        self.assertNotIn("min_amt_ma20", cfg["universe"])
+        self.assertNotIn("min_k_cache_mode", cfg["universe"])
+        self.assertTrue(cfg["dsl"]["allow_min_k"])
 
         self.assertEqual(cfg["preprocess"]["industry_col"], "sw_l1_name")
         self.assertEqual(cfg["preprocess"]["size_col"], "log_circ_mv")
@@ -35,6 +40,8 @@ class TestAutoFactorPureEvalStdlib(unittest.TestCase):
         self.assertEqual(cfg["pure_eval"]["n_quantiles"], 10)
         self.assertEqual(cfg["pure_eval"]["one_way_cost"], 0.0015)
         self.assertEqual(cfg["pure_eval"]["core_min_mono"], 0.50)
+        self.assertEqual(cfg["pure_eval"]["core_min_long_ex"], 0.025)
+        self.assertEqual(cfg["pure_eval"]["core_min_q10_minus_q5"], 0.0)
         self.assertFalse(cfg["pure_eval"]["core_require_net_long_pos"])
         self.assertTrue(cfg["pure_eval"]["core_require_worst_phase_pos"])
         self.assertEqual(cfg["pure_eval"]["min_pos_ric_years"], 0)
@@ -45,12 +52,33 @@ class TestAutoFactorPureEvalStdlib(unittest.TestCase):
         self.assertNotIn("satellite_max_corr", cfg["pure_eval"])
         self.assertEqual(cfg["dsl"]["max_depth"], 7)
         self.assertEqual(cfg["dsl"]["max_nodes"], 20)
-        self.assertEqual(cfg["engine"]["conversation_mode"], "multi_turn")
+        self.assertNotIn("eval_mode", cfg["engine"])
+        self.assertNotIn("conversation_mode", cfg["engine"])
         self.assertGreaterEqual(cfg["engine"]["max_output_tokens"], 128000)
-        self.assertGreaterEqual(cfg["llm"]["max_total_tokens_per_run"], 5000000)
+        self.assertEqual(cfg["engine"]["batch_size"], 15)
+        self.assertGreaterEqual(cfg["llm"]["max_total_tokens_per_run"], 15000000)
+        self.assertEqual(cfg["llm"]["max_calls_per_run"], 120)
+        self.assertEqual(cfg["llm"]["timeout_s"], 600)
         self.assertTrue(cfg["gp_refine"]["enabled"])
-        self.assertEqual(cfg["gp_refine"]["max_evals"], 160)
-        self.assertEqual(cfg["gp_refine"]["post_llm_rounds"], 1)
+        self.assertEqual(cfg["gp_refine"]["population_size"], 40)
+        self.assertEqual(cfg["gp_refine"]["generations"], 6)
+        self.assertEqual(cfg["gp_refine"]["max_evals"], 240)
+        self.assertEqual(cfg["gp_refine"]["post_llm_rounds"], 2)
+        self.assertEqual(cfg["gp_refine"]["param_mut_prob"], 0.20)
+        self.assertEqual(cfg["gp_refine"]["sign_flip_prob"], 0.05)
+        self.assertEqual(cfg["gp_refine"]["fitness_ic_weight"], 0.35)
+        self.assertEqual(cfg["gp_refine"]["fitness_long_ex_weight"], 0.30)
+        self.assertEqual(cfg["gp_refine"]["fitness_net_long_ex_weight"], 0.35)
+        self.assertEqual(cfg["gp_refine"]["fitness_icir_weight"], 0.15)
+        self.assertEqual(cfg["gp_refine"]["fitness_long_ex_cap"], 0.12)
+        self.assertEqual(cfg["gp_refine"]["fitness_net_long_ex_cap"], 0.10)
+        self.assertEqual(cfg["gp_refine"]["fitness_net_long_ex_floor"], -0.04)
+        self.assertEqual(cfg["gp_refine"]["fitness_inversion_penalty"], 0.50)
+        self.assertEqual(cfg["gp_refine"]["fitness_turnover_threshold"], 0.30)
+        self.assertEqual(cfg["gp_refine"]["fitness_turnover_penalty"], 0.04)
+        self.assertEqual(cfg["gp_refine"]["fitness_corr_threshold"], 0.55)
+        self.assertEqual(cfg["gp_refine"]["fitness_corr_penalty"], 0.18)
+        self.assertEqual(cfg["gp_refine"]["hof_max_corr"], 0.75)
 
     def test_pure_eval_v21_classify_gates(self) -> None:
         from research.auto_factor.common.pure_eval import _classify_pure_tier
@@ -112,6 +140,74 @@ class TestAutoFactorPureEvalStdlib(unittest.TestCase):
         tier_sat, _ = _classify_pure_tier(**{**base_kw, "o2o_ric": 0.015, "max_abs_corr": 0.65})
         self.assertEqual(tier_sat, "SATELLITE")
 
+        # v2.2：高 IC 但 LongEx < 2.5% 时降级 SATELLITE 并标记 G3_long<2.5% / INFO_short_driven
+        tier_low_long, flags_low_long = _classify_pure_tier(
+            **{
+                **base_kw,
+                "o2o_ric": 0.0675,
+                "long_ex_ann": 0.0157,
+                "core_min_long_ex": 0.025,
+                "core_min_q10_minus_q5": 0.0,
+                "q10_minus_q5": -0.004,
+                "top_half_spread": -0.031,
+                "long_share": 0.06,
+            }
+        )
+        self.assertEqual(tier_low_long, "SATELLITE")
+        self.assertIn("G3_long<2.5%", flags_low_long)
+        self.assertIn("G3_q10<q5", flags_low_long)
+        self.assertIn("INFO_q10_inversion", flags_low_long)
+        self.assertIn("INFO_short_driven", flags_low_long)
+
+        # v2.2：compute_long_side_diagnostics 兼容旧轨迹（缺失 quantiles / decay_o2o）
+        from research.auto_factor.common.trajectory import compute_long_side_diagnostics
+
+        legacy_diag = compute_long_side_diagnostics({"o2o_rank_ic": 0.04, "long_excess_ann_ret": 0.05})
+        self.assertIsNone(legacy_diag["o2o_rank_ic_1d"])
+        self.assertIsNone(legacy_diag["q10_minus_q5"])
+        self.assertIsNone(legacy_diag["top_half_spread"])
+        self.assertIsNone(legacy_diag["long_share"])
+        self.assertAlmostEqual(legacy_diag["long_quality_score"], 0.45 * 0.04 + 0.55 * 0.05, places=6)
+
+        full_diag = compute_long_side_diagnostics(
+            {
+                "o2o_rank_ic": 0.05,
+                "o2o_rank_icir": 3.55,
+                "long_excess_ann_ret": 0.04,
+                "short_excess_ann_ret": 0.16,
+                "decay_o2o": {"1d": 0.03},
+                "quantiles_ann_ret": {
+                    "Q5": 0.10, "Q6": 0.12, "Q7": 0.13, "Q8": 0.14, "Q9": 0.15, "Q10": 0.11,
+                },
+            },
+            holding_days=5,
+        )
+        self.assertAlmostEqual(full_diag["o2o_rank_ic_1d"], 0.03, places=6)
+        self.assertAlmostEqual(full_diag["o2o_rank_icir_period"], 3.55 / (252.0 / 5.0) ** 0.5, places=6)
+        self.assertAlmostEqual(full_diag["q10_minus_q5"], 0.01, places=6)
+        self.assertAlmostEqual(full_diag["top_half_spread"], -0.025, places=6)
+        self.assertAlmostEqual(full_diag["long_share"], 0.20, places=6)
+
+        diag_3w = compute_long_side_diagnostics(
+            {
+                "o2o_rank_ic": 0.05,
+                "long_excess_ann_ret": 0.06,
+                "net_long_excess_ann_ret": 0.04,
+            },
+            ic_weight=0.35,
+            long_ex_weight=0.30,
+            net_long_ex_weight=0.35,
+            long_ex_cap=0.12,
+            net_long_ex_cap=0.10,
+            net_long_ex_floor=-0.04,
+            inversion_penalty=0.50,
+        )
+        self.assertAlmostEqual(
+            diag_3w["long_quality_score"],
+            0.35 * 0.05 + 0.30 * 0.06 + 0.35 * 0.04,
+            places=6,
+        )
+
 
 @unittest.skipUnless(importlib.util.find_spec("polars") is not None, "polars required for pure_eval tests")
 class TestAutoFactorPureEvalPolars(unittest.TestCase):
@@ -120,7 +216,7 @@ class TestAutoFactorPureEvalPolars(unittest.TestCase):
     def test_pit_sw_l1_causal_and_no_duplication(self) -> None:
         import polars as pl
 
-        from research.auto_factor.common.fast_eval import attach_pit_sw_l1
+        from research.auto_factor.common.panel_loader import attach_pit_sw_l1
 
         dates = [date(2024, 1, 2) + timedelta(days=i) for i in range(10)]
         panel = pl.DataFrame(
@@ -165,7 +261,7 @@ class TestAutoFactorPureEvalPolars(unittest.TestCase):
         import math
         import polars as pl
 
-        from research.auto_factor.common.fast_eval import attach_valuation_daily
+        from research.auto_factor.common.panel_loader import attach_valuation_daily
 
         panel = pl.DataFrame(
             {
@@ -486,7 +582,7 @@ class TestAutoFactorPureEvalPolars(unittest.TestCase):
         prep_panel, ref_cols = prepare_pure_eval_panel(panel, base_cfg)
         res_opt, _ = evaluate_dsl_batch_pure(
             prep_panel,
-            {"f_mom": "cs_rank(ts_mean(ret_1d, 5))"},
+            {"f_mom": "cs_rank(ts_mean(ts_pct_chg(adj_close, 1), 5))"},
             ref_cols=ref_cols,
             cfg=base_cfg,
             enable_tede_pruning=False,
@@ -494,11 +590,15 @@ class TestAutoFactorPureEvalPolars(unittest.TestCase):
         self.assertEqual(res_opt[0]["tier"], "CORE", res_opt[0])
         self.assertLess(res_opt[0]["net_long_excess_ann_ret"], 0.0)
         self.assertIn("INFO_neg_net_long", res_opt[0]["flags"])
+        # v2.2 极简字段契约：仅新增 o2o_pearson_ic，不落盘派生多头诊断键
+        self.assertIn("o2o_pearson_ic", res_opt[0])
+        for derived_key in ("q10_minus_q5", "top_half_spread", "long_share", "o2o_rank_ic_1d", "long_quality_score"):
+            self.assertNotIn(derived_key, res_opt[0])
 
         strict_cfg = {**base_cfg, "pure_eval": {**base_cfg["pure_eval"], "core_require_net_long_pos": True}}
         res_strict, _ = evaluate_dsl_batch_pure(
             prep_panel,
-            {"f_mom": "cs_rank(ts_mean(ret_1d, 5))"},
+            {"f_mom": "cs_rank(ts_mean(ts_pct_chg(adj_close, 1), 5))"},
             ref_cols=ref_cols,
             cfg=strict_cfg,
             enable_tede_pruning=False,
@@ -605,6 +705,345 @@ class TestAutoFactorPureEvalPolars(unittest.TestCase):
             eligible_col="eligible_pool",
         )
         self.assertEqual(corrs_single, corrs_ref)
+
+    def test_preprocess_in_pool_compact_equivalence(self) -> None:
+        import numpy as np
+        import polars as pl
+
+        from research.auto_factor.common.pure_eval import preprocess_in_pool
+        from research.factors.base import preprocess_factor
+
+        rng = np.random.default_rng(77)
+        n_stocks = 50
+        n_days = 10
+        dates = [date(2024, 5, 1) + timedelta(days=i) for i in range(n_days)]
+        industries = ["电子", "银行", "医药生物", "机械设备", "计算机"]
+        rows: list[dict[str, object]] = []
+        for s_idx in range(n_stocks):
+            for d_idx, dt_val in enumerate(dates):
+                val = float(rng.normal(0.0, 2.0))
+                if s_idx == 0 and d_idx == 2:
+                    val = float("nan")
+                elif s_idx == 1 and d_idx == 3:
+                    val = float("inf")
+                rows.append(
+                    {
+                        "symbol": f"00{s_idx:04d}.SZ",
+                        "dt": dt_val,
+                        "sw_l1_name": industries[s_idx % len(industries)],
+                        "log_circ_mv": float(22.0 + rng.normal(0.0, 0.8)),
+                        "raw_f": val,
+                        "eligible_pool": (s_idx % 3 != 0) and (d_idx >= 1),
+                    }
+                )
+        panel = pl.DataFrame(rows)
+        # 参考实现：全表 mask 为 null 后再走 preprocess_factor
+        ref = preprocess_factor(
+            panel.with_columns(
+                pl.when(pl.col("eligible_pool")).then(pl.col("raw_f")).otherwise(None).alias("_mask")
+            ),
+            col="_mask",
+            out_col="ref_clean",
+            n_mad=5.0,
+            industry_col="sw_l1_name",
+            size_col="log_circ_mv",
+            min_ind_count=3,
+            date_col="dt",
+        )
+        got = preprocess_in_pool(
+            panel,
+            factor_col="raw_f",
+            eligible_col="eligible_pool",
+            out_col="got_clean",
+            n_mad=5.0,
+            industry_col="sw_l1_name",
+            size_col="log_circ_mv",
+            min_ind_count=3,
+            date_col="dt",
+        )
+        self.assertEqual(got.height, panel.height)
+        self.assertEqual(got.get_column("symbol").to_list(), panel.get_column("symbol").to_list())
+        self.assertEqual(got.get_column("dt").to_list(), panel.get_column("dt").to_list())
+        # 非合格行必须为 null
+        non_elig_non_null = got.filter(~pl.col("eligible_pool") & pl.col("got_clean").is_not_null()).height
+        self.assertEqual(non_elig_non_null, 0)
+        # 逐行数值完全等价（atol=1e-12）
+        a = got.get_column("got_clean").to_numpy().astype(float)
+        b = ref.get_column("ref_clean").to_numpy().astype(float)
+        mask_both = np.isfinite(a) | np.isfinite(b)
+        np.testing.assert_allclose(a[mask_both], b[mask_both], atol=1e-12, rtol=1e-12, equal_nan=True)
+
+    def test_fast_c2c_rank_ic_decay_both_and_precomputed_half_life(self) -> None:
+        import math
+        import numpy as np
+        import polars as pl
+
+        from research.auto_factor.common.pure_eval import (
+            _compute_all_phase_rank_ic,
+            _compute_strict_ic_decay_both,
+            attach_strict_forward_returns,
+            compute_marginal_ic_half_life,
+            compute_strict_ic_decay,
+            precompute_marginal_lag_returns,
+        )
+        from research.factors.eval import PeriodSlice, evaluate_factor_cs
+
+        rng = np.random.default_rng(43)
+        n_stocks = 60
+        n_days = 50
+        dates = [date(2024, 1, 2) + timedelta(days=i) for i in range(n_days)]
+        rows: list[dict[str, object]] = []
+        for s_idx in range(n_stocks):
+            sym = f"30{s_idx:04d}.SZ"
+            sig = float(rng.normal(0.0, 1.0))
+            px = 10.0
+            for d_idx, dt_val in enumerate(dates):
+                if s_idx < 4 and d_idx in (12, 13, 25):
+                    continue
+                sig = 0.78 * sig + 0.22 * float(rng.normal(0.0, 1.0))
+                if d_idx > 0:
+                    px = px * math.exp(0.010 * sig + float(rng.normal(0.0, 0.005)))
+                rows.append(
+                    {
+                        "symbol": sym,
+                        "dt": dt_val,
+                        "adj_open": px * 0.999,
+                        "adj_close": px,
+                        "f_sig": sig,
+                        "f_sig2": sig * 0.6 + float(rng.normal(0.0, 0.4)),
+                        "is_suspended": False,
+                        "is_one_word": False,
+                        "is_limit_up": False,
+                        "eligible_pool": (d_idx >= 5) and (s_idx % 5 != 0),
+                    }
+                )
+        panel = pl.DataFrame(rows)
+        panel = attach_strict_forward_returns(panel, [1, 3, 5, 10], ret_mode="open_to_open")
+        panel = attach_strict_forward_returns(panel, [1, 3, 5, 10], ret_mode="close_to_close")
+
+        start_dt, end_dt = dates[5], dates[-1]
+        ref_c2c = evaluate_factor_cs(
+            panel,
+            factor_col="f_sig",
+            ret_col="_c2c_fwd_5d",
+            date_col="dt",
+            symbol_col="symbol",
+            n_quantiles=10,
+            tradable_only=True,
+            eligible_col="eligible_pool",
+            periods=[PeriodSlice("IS", start_dt, end_dt)],
+            holding_days=5,
+            ret_mode=None,
+            min_cs_n=25,
+            one_way_cost=0.0,
+            top_n=None,
+        )["IS"]["mean_rank_ic"]
+        fast_c2c = _compute_all_phase_rank_ic(
+            panel,
+            factor_col="f_sig",
+            ret_col="_c2c_fwd_5d",
+            holding_days=5,
+            eligible_col="eligible_pool",
+            min_cs_n=25,
+            start_date=start_dt,
+            end_date=end_dt,
+        )
+        self.assertAlmostEqual(fast_c2c, float(ref_c2c), places=12)
+
+        d_o2o_ref = compute_strict_ic_decay(
+            panel, "f_sig", [1, 3, 5, 10], ret_prefix="_o2o_fwd_", eligible_col="eligible_pool", min_cs_n=25, start_date=start_dt, end_date=end_dt
+        )
+        d_c2c_ref = compute_strict_ic_decay(
+            panel, "f_sig", [1, 3, 5, 10], ret_prefix="_c2c_fwd_", eligible_col="eligible_pool", min_cs_n=25, start_date=start_dt, end_date=end_dt
+        )
+        d_o2o_fast, d_c2c_fast = _compute_strict_ic_decay_both(
+            panel, "f_sig", [1, 3, 5, 10], eligible_col="eligible_pool", min_cs_n=25, start_date=start_dt, end_date=end_dt
+        )
+        self.assertEqual(d_o2o_fast, d_o2o_ref)
+        self.assertEqual(d_c2c_fast, d_c2c_ref)
+
+        lag_df = precompute_marginal_lag_returns(
+            panel,
+            ret_1d_col="_o2o_fwd_1d",
+            max_lag=10,
+            eligible_col="eligible_pool",
+            start_date=start_dt,
+            end_date=end_dt,
+        )
+        self.assertIsNotNone(lag_df)
+        for col in ("f_sig", "f_sig2"):
+            hl_uncached = compute_marginal_ic_half_life(
+                panel, col, max_lag=10, eligible_col="eligible_pool", min_cs_n=25, start_date=start_dt, end_date=end_dt
+            )
+            hl_cached = compute_marginal_ic_half_life(
+                panel,
+                col,
+                max_lag=10,
+                eligible_col="eligible_pool",
+                min_cs_n=25,
+                start_date=start_dt,
+                end_date=end_dt,
+                precomputed_lag_df=lag_df,
+            )
+            self.assertEqual(hl_cached, hl_uncached)
+
+    def test_prune_to_pit_symbols_keeps_warmup_history(self) -> None:
+        from unittest.mock import patch
+        import polars as pl
+
+        from research.auto_factor.common.panel_loader import load_is_panel
+
+        dates = [date(2023, 1, 1) + timedelta(days=i) for i in range(5)]
+        # A 仅在末日入池但应保留全部预热历史；B 从未入池应被提前裁剪
+        raw_panel = pl.DataFrame(
+            {
+                "symbol": ["000001.SZ"] * 5 + ["000002.SZ"] * 5,
+                "dt": dates * 2,
+                "adj_close": [10.0 + i for i in range(10)],
+                "tradable": [True] * 10,
+            }
+        )
+        mem_df = pl.DataFrame(
+            {
+                "symbol": ["000001.SZ"],
+                "effective_date": [dates[-1]],
+            }
+        )
+        cfg = {
+            "window": {"start_date": dates[2].isoformat(), "is_end": dates[-1].isoformat(), "warmup_days": 2},
+            "universe": {"index_code": "000852.SH", "prune_to_pit_symbols": True},
+        }
+        with patch("research.auto_factor.common.panel_loader.QuantDataLoader") as mock_loader_cls, patch(
+            "research.auto_factor.common.panel_loader.load_index_membership", return_value=mem_df
+        ):
+            mock_loader_cls.return_value.load_daily_panel.return_value = raw_panel
+            out = load_is_panel(cfg, data_root="/tmp/unused")
+
+        self.assertEqual(sorted(out.get_column("symbol").unique().to_list()), ["000001.SZ"])
+        self.assertEqual(out.height, 5)
+
+    def test_active_corrs_batched_equiv_and_pool_float32(self) -> None:
+        import math
+        import numpy as np
+        import polars as pl
+
+        from research.auto_factor.common.pure_eval import (
+            _compute_active_corrs_single_pass,
+            evaluate_dsl_batch_pure,
+            prepare_pure_eval_panel,
+        )
+
+        rng = np.random.default_rng(7)
+        n_stocks, n_days = 40, 60
+        dates = [date(2024, 1, 2) + timedelta(days=i) for i in range(n_days)]
+        industries = ["电子", "银行", "医药生物", "机械设备"]
+        syms, dts, sws, log_mvs, opens, highs, lows, closes, vols, amts, td_idxs = ([] for _ in range(11))
+        base_mv = rng.normal(22.0, 0.7, size=n_stocks)
+        for s_idx in range(n_stocks):
+            px = 10.0
+            state_r = float(rng.normal(0.0, 0.01))
+            for d_idx, dt_val in enumerate(dates):
+                r = 0.6 * state_r + 0.4 * float(rng.normal(0.0, 0.012))
+                px = px * math.exp(r) if d_idx > 0 else px
+                state_r = r
+                syms.append(f"60{s_idx:04d}.SH")
+                dts.append(dt_val)
+                sws.append(industries[s_idx % len(industries)])
+                log_mvs.append(float(base_mv[s_idx]))
+                opens.append(px * 0.999)
+                highs.append(px * 1.01)
+                lows.append(px * 0.99)
+                closes.append(px)
+                v = float(max(1e4, 1e6 * math.exp(rng.normal(0.0, 0.25))))
+                vols.append(v)
+                amts.append(v * px)
+                td_idxs.append(d_idx)
+
+        panel = pl.DataFrame(
+            {
+                "symbol": syms,
+                "dt": dts,
+                "_td_idx": td_idxs,
+                "sw_l1_name": sws,
+                "log_circ_mv": log_mvs,
+                "adj_open": opens,
+                "adj_high": highs,
+                "adj_low": lows,
+                "adj_close": closes,
+                "volume": vols,
+                "amount": amts,
+                "tradable": [True] * len(syms),
+                "in_index": [True] * len(syms),
+                "eligible_pool": [True] * len(syms),
+            }
+        )
+        # 1) 分批 corr_batch_size=2 与整批 corr_batch_size=64 输出 100% 等价
+        refs = {f"r{i}": f"ref_{i}" for i in range(6)}
+        panel = panel.with_columns(
+            pl.Series("cand", rng.normal(0.0, 1.0, size=panel.height)),
+            *[pl.Series(f"ref_{i}", rng.normal(0.0, 1.0, size=panel.height)) for i in range(6)],
+        )
+        c_small = _compute_active_corrs_single_pass(panel, "cand", refs, top_k=6, min_cs_n=20, corr_batch_size=2)
+        c_large = _compute_active_corrs_single_pass(panel, "cand", refs, top_k=6, min_cs_n=20, corr_batch_size=64)
+        self.assertEqual(c_small, c_large)
+
+        # 2) evaluate_dsl_batch_pure 保留进活跃池的 {fname}_clean 列 dtype 必须为 Float32
+        cfg = {
+            "window": {"start_date": dates[20].isoformat(), "is_end": dates[-1].isoformat(), "oos_start": "2026-01-01"},
+            "preprocess": {"industry_col": "sw_l1_name", "size_col": "log_circ_mv", "n_mad": 5.0, "min_ind_count": 3},
+            "pure_eval": {
+                "holding_days": 5,
+                "n_quantiles": 10,
+                "min_coverage": 0.80,
+                "core_min_o2o_ric": 0.01,
+                "core_min_mono": 0.30,
+                "core_min_long_ex": 0.0,
+                "core_require_net_long_pos": False,
+                "core_require_worst_phase_pos": False,
+                "satellite_min_o2o_ric": 0.005,
+                "min_retention": 0.30,
+                "decay_horizons": [1, 5],
+                "half_life_max_lag": 5,
+                "min_cs_n": 20,
+            },
+        }
+        prep_panel, ref_cols = prepare_pure_eval_panel(panel, cfg)
+        results, out_panel = evaluate_dsl_batch_pure(
+            prep_panel,
+            {"f_mom": "ts_pct_chg(adj_close, 1)"},
+            ref_cols=ref_cols,
+            cfg=cfg,
+            allow_min_k=False,
+            keep_passed_cols=True,
+            enable_tede_pruning=False,
+        )
+        self.assertTrue(results[0]["passed"], results[0])
+        self.assertEqual(out_panel.schema["f_mom_clean"], pl.Float32)
+
+        # 3) fail_reasons 不得混入纯遥测 INFO_* 标签（flags 中仍保留）
+        fail_cfg = {
+            **cfg,
+            "pure_eval": {
+                **cfg["pure_eval"],
+                "core_min_o2o_ric": 0.99,
+                "satellite_min_o2o_ric": 0.99,
+                "core_require_net_long_pos": False,
+                "core_require_worst_phase_pos": False,
+                "corr_warn_threshold": 0.0,
+            },
+        }
+        fail_res, _ = evaluate_dsl_batch_pure(
+            prep_panel,
+            {"f_fail_info": "ts_pct_chg(adj_close, 1)"},
+            ref_cols=ref_cols,
+            cfg=fail_cfg,
+            allow_min_k=False,
+            keep_passed_cols=False,
+            enable_tede_pruning=False,
+        )
+        self.assertFalse(fail_res[0]["passed"])
+        self.assertTrue(any(str(f).startswith("INFO_") for f in fail_res[0]["flags"]))
+        self.assertFalse(any(str(f).startswith("INFO_") for f in fail_res[0]["fail_reasons"]), fail_res[0]["fail_reasons"])
 
 
 if __name__ == "__main__":

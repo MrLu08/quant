@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import os
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Mapping
@@ -18,6 +19,7 @@ import duckdb
 import polars as pl
 
 from research.core.data_loader import QuantDataLoader
+from research.core.intraday_engine import materialize_eager_grid
 
 
 def normalize_member_symbol(col: str = "member") -> pl.Expr:
@@ -323,6 +325,69 @@ def attach_valuation_daily(
     return out
 
 
+def load_fund_flow_daily_is(
+    data_root: str | Path,
+    start_date: str | date,
+    end_date: str | date,
+) -> pl.DataFrame:
+    """只读加载 `[start_date, end_date]` 的 `raw/fund_flow_daily`（主动买卖成交额）。"""
+    start_iso = start_date.isoformat() if isinstance(start_date, date) else str(start_date)
+    end_iso = end_date.isoformat() if isinstance(end_date, date) else str(end_date)
+    ff_glob = str(Path(data_root) / "fund_flow_daily" / "*.parquet")
+    sql = f"""
+    SELECT
+        symbol,
+        CAST(date AS DATE) AS dt,
+        CAST(buy_value AS DOUBLE) AS buy_value,
+        CAST(sell_value AS DOUBLE) AS sell_value
+    FROM read_parquet('{ff_glob}')
+    WHERE CAST(date AS DATE) BETWEEN DATE '{start_iso}' AND DATE '{end_iso}'
+    """
+    con = duckdb.connect(":memory:")
+    try:
+        return pl.from_arrow(con.sql(sql).to_arrow_table())
+    finally:
+        con.close()
+
+
+def attach_fund_flow_daily(
+    panel: pl.DataFrame,
+    ff_df: pl.DataFrame,
+    *,
+    date_col: str = "dt",
+    symbol_col: str = "symbol",
+) -> pl.DataFrame:
+    """挂接每日逐笔主动买入/卖出成交额（`buy_value`, `sell_value`），负值或非有限值置空。"""
+    n_in = panel.height
+    ff_clean = ff_df
+    if ff_clean.schema.get("dt") != pl.Date:
+        ff_clean = ff_clean.with_columns(pl.col("dt").cast(pl.Date))
+    ff_clean = ff_clean.select(
+        [
+            pl.col("symbol").alias(symbol_col),
+            pl.col("dt").alias(date_col),
+            pl.col("buy_value").cast(pl.Float64),
+            pl.col("sell_value").cast(pl.Float64),
+        ]
+    ).unique(subset=[symbol_col, date_col], keep="last")
+
+    overlap = [c for c in ("buy_value", "sell_value") if c in panel.columns]
+    base = panel.drop(overlap) if overlap else panel
+    out = base.join(ff_clean, on=[symbol_col, date_col], how="left").with_columns(
+        pl.when(pl.col("buy_value").is_finite() & (pl.col("buy_value") >= 0))
+        .then(pl.col("buy_value"))
+        .otherwise(None)
+        .alias("buy_value"),
+        pl.when(pl.col("sell_value").is_finite() & (pl.col("sell_value") >= 0))
+        .then(pl.col("sell_value"))
+        .otherwise(None)
+        .alias("sell_value"),
+    )
+    if out.height != n_in:
+        raise AssertionError(f"attach_fund_flow_daily changed row count: {n_in} -> {out.height}")
+    return out
+
+
 def attach_trade_date_index(
     panel: pl.DataFrame,
     *,
@@ -347,7 +412,6 @@ def load_is_panel(
     """硬隔离加载仅属于 IS 样本窗的纯内存研究面板（绝对不触碰 OOS 日期）。"""
     win = cfg.get("window") or {}
     univ = cfg.get("universe") or {}
-    fe = cfg.get("fast_eval") or {}
 
     start_date = str(win["start_date"])
     is_end = str(win["is_end"])
@@ -361,8 +425,8 @@ def load_is_panel(
         if is_end_dt >= oos_start_dt:
             raise ValueError(f"IS/OOS overlap detected: is_end={is_end} >= oos_start={win['oos_start']}")
 
-    loader = QuantDataLoader(data_root=data_root)
-    resolved_root = loader.data_root
+    resolved_data_root = data_root if data_root is not None else os.environ.get("QUANT_DATA_ROOT", "data/raw")
+    loader = QuantDataLoader(data_root=resolved_data_root)
     panel = loader.load_daily_panel(
         start_date=start_date,
         end_date=is_end,
@@ -373,39 +437,55 @@ def load_is_panel(
         min_amt_ma20=float(univ.get("min_amt_ma20", 0.0)),
     )
 
-    if bool(univ.get("load_min_k", False)):
-        intra = loader.aggregate_intraday_features(
-            start_date=start_date,
-            end_date=is_end,
-            markets=tuple(univ.get("markets") or ("SH", "SZ")),
-            exclude_0930=bool(univ.get("exclude_0930", True)),
-            warmup_days=warmup_days,
-        )
-        panel = panel.join(intra, on=["symbol", "dt"], how="left").with_columns(
-            pl.when(pl.col("raw_vwap") > 0)
-            .then(pl.col("close") / pl.col("raw_vwap") - 1.0)
-            .otherwise(None)
-            .alias("intra_vwap_bias")
-        )
-
     # 物理封存校验：绝对不存在 > is_end 的行情记录
     actual_max = panel.get_column("dt").max()
     if actual_max is not None and actual_max > is_end_dt:
         raise AssertionError(f"OOS data leaked into IS panel: max_dt={actual_max} > is_end={is_end_dt}")
 
+    pit_symbols: list[str] | None = None
     index_code = univ.get("index_code")
     if index_code:
-        mem_df = load_index_membership(resolved_root, str(index_code), is_end_dt)
+        mem_df = load_index_membership(data_root, str(index_code), is_end_dt)
         panel = attach_pit_index_membership(panel, mem_df, index_code=str(index_code))
+        if mem_df.height > 0:
+            pit_symbols = sorted(mem_df.get_column("symbol").unique().to_list())
+            # 提前按 PIT 历史成分股并集裁剪面板：每只入选标的仍保留完整预热期与 IS 连续历史
+            if bool(univ.get("prune_to_pit_symbols", True)):
+                panel = panel.filter(pl.col("symbol").is_in(pit_symbols))
+
+    load_mk = bool(univ.get("load_min_k", False))
+    cache_mode = univ.get("min_k_cache_mode")
+    if cache_mode is not None and str(cache_mode).strip().lower() != "eager_grid":
+        raise ValueError("Only eager_grid is supported; lazy_batch has been removed")
+    if load_mk:
+        intra = materialize_eager_grid(
+            loader,
+            start_date=start_date,
+            end_date=is_end,
+            markets=tuple(univ.get("markets") or ("SH", "SZ")),
+            exclude_0930=bool(univ.get("exclude_0930", True)),
+            warmup_days=warmup_days,
+            symbols=pit_symbols,
+            chunk_months=int(univ.get("min_k_chunk_months", 1)),
+            memory_limit=str(univ.get("min_k_memory_limit", "4GB")),
+            threads=int(univ.get("min_k_threads", 4)),
+            temp_directory=univ.get("min_k_temp_dir"),
+            float32_cache=bool(univ.get("min_k_float32_cache", True)),
+        )
+        panel = panel.join(intra, on=["symbol", "dt"], how="left")
 
     if bool(univ.get("load_sw_l1", False)):
-        sw_df = load_pit_sw_l1_intervals(resolved_root, is_end_dt)
+        sw_df = load_pit_sw_l1_intervals(data_root, is_end_dt)
         panel = attach_pit_sw_l1(panel, sw_df)
 
     use_pit_st = bool(univ.get("use_pit_st", False))
     if bool(univ.get("load_valuation_daily", False)) or use_pit_st:
-        val_df = load_valuation_daily_is(resolved_root, load_start, is_end_dt)
+        val_df = load_valuation_daily_is(data_root, load_start, is_end_dt)
         panel = attach_valuation_daily(panel, val_df)
+
+    if bool(univ.get("load_fund_flow_daily", False)):
+        ff_df = load_fund_flow_daily_is(data_root, load_start, is_end_dt)
+        panel = attach_fund_flow_daily(panel, ff_df)
 
     panel = attach_trade_date_index(panel)
 
@@ -415,9 +495,4 @@ def load_is_panel(
     if use_pit_st and "pit_not_st" in panel.columns:
         elig_expr = elig_expr & pl.col("pit_not_st") & pl.col("pit_tradestatus_ok")
     panel = panel.with_columns(elig_expr.alias("eligible_pool"))
-
-    holding_days = int(fe.get("holding_days", 5))
-    panel = panel.sort(["symbol", "dt"]).with_columns(
-        (pl.col("adj_close").shift(-holding_days).over("symbol") / pl.col("adj_close") - 1.0).alias("_fast_fwd_ret")
-    )
-    return panel
+    return panel.sort(["symbol", "dt"])

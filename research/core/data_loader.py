@@ -6,15 +6,19 @@
 
 from __future__ import annotations
 
+import gc
+import os
+import re
 import time
 from datetime import date, timedelta
-import os
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Iterator, Sequence
 
 import duckdb
 import numpy as np
 import polars as pl
+
+from research.core.intraday_engine import IntradayFeatureSpec
 
 
 ADJ_START_DATE = date(2021, 1, 4)
@@ -251,6 +255,224 @@ class QuantDataLoader:
 
         return df
 
+    def _min_k_files_by_month(
+        self,
+        start_dt: date,
+        end_dt: date,
+        markets: Sequence[str],
+    ) -> list[tuple[tuple[int, int], list[str]]]:
+        """按文件名 `min_k_YYYY-MM_{MKT}.parquet` 严格裁剪月份与市场，绝不触碰越界文件。"""
+        base = self.data_root / "min_k"
+        if not base.exists():
+            raise FileNotFoundError(f"min_k directory not found: {base}")
+        market_set = {str(m) for m in markets}
+        start_ym = (start_dt.year, start_dt.month)
+        end_ym = (end_dt.year, end_dt.month)
+        pat = re.compile(r"^min_k_(\d{4})-(\d{2})_([A-Z]+)\.parquet$")
+        by_ym: dict[tuple[int, int], list[str]] = {}
+        for p in sorted(base.iterdir()):
+            m = pat.match(p.name)
+            if not m:
+                continue
+            ym = (int(m.group(1)), int(m.group(2)))
+            mkt = m.group(3)
+            if mkt in market_set and start_ym <= ym <= end_ym:
+                by_ym.setdefault(ym, []).append(str(p))
+        if not by_ym:
+            raise FileNotFoundError(
+                f"No min_k files matched markets={sorted(market_set)}, range={start_ym}..{end_ym}"
+            )
+        return sorted(by_ym.items(), key=lambda kv: kv[0])
+
+    def _connect_limited(
+        self,
+        *,
+        memory_limit: str | None = None,
+        threads: int | None = None,
+        temp_directory: str | Path | None = None,
+    ) -> duckdb.DuckDBPyConnection:
+        con = duckdb.connect(":memory:")
+        mem = memory_limit if memory_limit is not None else self.memory_limit
+        thr = int(threads) if threads is not None else int(self.threads)
+        con.execute(f"SET memory_limit='{mem}';")
+        con.execute(f"SET threads={thr};")
+        con.execute("SET preserve_insertion_order=false;")
+        if temp_directory is not None:
+            tdir = Path(temp_directory).expanduser().resolve()
+            tdir.mkdir(parents=True, exist_ok=True)
+            tdir_sql = str(tdir).replace("'", "''")
+            con.execute(f"SET temp_directory='{tdir_sql}';")
+        return con
+
+    def iter_min_k_raw_chunks(
+        self,
+        *,
+        start_date: str,
+        end_date: str,
+        markets: Sequence[str] = ("SH", "SZ"),
+        exclude_0930: bool = True,
+        warmup_days: int = 90,
+        symbols: Sequence[str] | None = None,
+        need_hl: bool = True,
+        chunk_months: int = 1,
+        memory_limit: str | None = "4GB",
+        threads: int | None = 8,
+        temp_directory: str | Path | None = None,
+    ) -> Iterator[pl.DataFrame]:
+        """纯 IO 分块读取原始 `min_k` 分钟线（按文件名严格裁剪月份与市场，零聚合语义）。"""
+        market_re = re.compile(r"^[A-Z]+$")
+        for m in markets:
+            if not market_re.match(str(m)):
+                raise ValueError(f"Invalid market code {m!r}; expected uppercase letters")
+        market_sql = ", ".join(f"'{m}'" for m in markets)
+
+        start_dt = date.fromisoformat(start_date)
+        end_dt = date.fromisoformat(end_date)
+        load_start = max(ADJ_START_DATE, start_dt - timedelta(days=warmup_days))
+        monthly_groups = self._min_k_files_by_month(load_start, end_dt, markets)
+
+        sym_arrow = None
+        if symbols is not None:
+            pairs: list[tuple[str, str]] = []
+            seen_pair: set[tuple[str, str]] = set()
+            for raw_sym in symbols:
+                s = str(raw_sym).strip()
+                if "." not in s:
+                    continue
+                code, mkt = s.split(".", 1)
+                if mkt in markets and (mkt, code) not in seen_pair:
+                    seen_pair.add((mkt, code))
+                    pairs.append((mkt, code))
+            if not pairs:
+                return
+            sym_arrow = pl.DataFrame(
+                {"market": [p[0] for p in pairs], "code": [p[1] for p in pairs]}
+            ).to_arrow()
+
+        pfx = "raw." if sym_arrow is not None else ""
+        bar_filter = f"AND substr({pfx}date, 12, 5) > '09:30'" if exclude_0930 else ""
+        hl_sql = (
+            f",\n            {pfx}high / 1000.0 AS h,\n            {pfx}low / 1000.0 AS l" if need_hl else ""
+        )
+
+        step = max(1, int(chunk_months))
+        for idx in range(0, len(monthly_groups), step):
+            chunk_files = [f for _, flist in monthly_groups[idx : idx + step] for f in flist]
+            if not chunk_files:
+                continue
+            from_clause = (
+                f"read_parquet({chunk_files!r}) raw\n"
+                "        INNER JOIN _target_syms t\n"
+                "            ON raw.market = t.market AND raw.code = t.code"
+                if sym_arrow is not None
+                else f"read_parquet({chunk_files!r})"
+            )
+            sql = f"""
+        SELECT
+            {pfx}code || '.' || {pfx}market AS symbol,
+            CAST(substr({pfx}date, 1, 10) AS DATE) AS dt,
+            CAST(substr({pfx}date, 12, 2) AS SMALLINT) * 100 + CAST(substr({pfx}date, 15, 2) AS SMALLINT) AS hm_i,
+            {pfx}open / 1000.0 AS o{hl_sql},
+            {pfx}close / 1000.0 AS c,
+            {pfx}volume / 10.0 AS v,
+            CAST({pfx}amount AS DOUBLE) AS a
+        FROM {from_clause}
+        WHERE {pfx}market IN ({market_sql})
+          AND substr({pfx}date, 1, 10) BETWEEN '{load_start.isoformat()}' AND '{end_dt.isoformat()}'
+          {bar_filter}
+        """
+            con = self._connect_limited(
+                memory_limit=memory_limit,
+                threads=threads,
+                temp_directory=temp_directory,
+            )
+            try:
+                if sym_arrow is not None:
+                    con.register("_target_syms", sym_arrow)
+                part = pl.from_arrow(con.sql(sql).to_arrow_table())
+            finally:
+                con.close()
+
+            if part.height > 0:
+                yield part
+            del part
+            gc.collect()
+
+    def run_min_k_chunked_sql(
+        self,
+        sql_builder: Callable[[list[str], date, date, bool], str],
+        *,
+        start_date: str,
+        end_date: str,
+        markets: Sequence[str] = ("SH", "SZ"),
+        warmup_days: int = 90,
+        symbols: Sequence[str] | None = None,
+        out_schema: dict[str, pl.DataType] | None = None,
+        chunk_months: int = 1,
+        memory_limit: str | None = "4GB",
+        threads: int | None = 4,
+        temp_directory: str | Path | None = None,
+    ) -> pl.DataFrame:
+        """纯 IO 分块流式 DuckDB 执行器：按文件名严格裁剪月份，零业务特征预设知识。
+
+        `sql_builder(chunk_files, load_start, end_dt, use_target_syms_table)` 返回当前分块的 SQL 字符串。
+        """
+        start_dt = date.fromisoformat(start_date)
+        end_dt = date.fromisoformat(end_date)
+        load_start = max(ADJ_START_DATE, start_dt - timedelta(days=warmup_days))
+        monthly_groups = self._min_k_files_by_month(load_start, end_dt, markets)
+
+        empty_schema = out_schema if out_schema is not None else {"symbol": pl.Utf8, "dt": pl.Date}
+        sym_arrow = None
+        if symbols is not None:
+            pairs: list[tuple[str, str]] = []
+            seen_pair: set[tuple[str, str]] = set()
+            for raw_sym in symbols:
+                s = str(raw_sym).strip()
+                if "." not in s:
+                    continue
+                code, mkt = s.split(".", 1)
+                if mkt in markets and (mkt, code) not in seen_pair:
+                    seen_pair.add((mkt, code))
+                    pairs.append((mkt, code))
+            if not pairs:
+                return pl.DataFrame(schema=empty_schema)
+            sym_arrow = pl.DataFrame(
+                {"market": [p[0] for p in pairs], "code": [p[1] for p in pairs]}
+            ).to_arrow()
+
+        step = max(1, int(chunk_months))
+        chunks: list[pl.DataFrame] = []
+        for idx in range(0, len(monthly_groups), step):
+            chunk_files = [f for _, flist in monthly_groups[idx : idx + step] for f in flist]
+            if not chunk_files:
+                continue
+
+            sql = sql_builder(chunk_files, load_start, end_dt, sym_arrow is not None)
+            con = self._connect_limited(
+                memory_limit=memory_limit,
+                threads=threads,
+                temp_directory=temp_directory,
+            )
+            try:
+                if sym_arrow is not None:
+                    con.register("_target_syms", sym_arrow)
+                part = pl.from_arrow(con.sql(sql).to_arrow_table())
+            finally:
+                con.close()
+
+            if part.height > 0:
+                chunks.append(part)
+            gc.collect()
+
+        if not chunks:
+            return pl.DataFrame(schema=empty_schema)
+        return (
+            pl.concat(chunks, how="vertical")
+            .unique(subset=["symbol", "dt"], keep="last")
+            .sort(["symbol", "dt"])
+        )
+
     def aggregate_intraday_features(
         self,
         start_date: str,
@@ -258,71 +480,44 @@ class QuantDataLoader:
         markets: Sequence[str] = ("SH", "SZ"),
         exclude_0930: bool = True,
         warmup_days: int = 90,
+        *,
+        symbols: Sequence[str] | None = None,
+        feature_specs: Sequence[IntradayFeatureSpec] | None = None,
+        chunk_months: int = 3,
+        memory_limit: str | None = "4GB",
+        threads: int | None = 4,
+        temp_directory: str | Path | None = None,
     ) -> pl.DataFrame:
-        """纯内存流式聚合 min_k 分钟线为日频微观结构特征，零落盘。
-
-        所有特征均采用日内价格比值/相关性/成交额占比，天然满足复权不变性。
-        """
-        start_dt = date.fromisoformat(start_date)
-        end_dt = date.fromisoformat(end_date)
-        load_start = max(ADJ_START_DATE, start_dt - timedelta(days=warmup_days))
-        years = list(range(load_start.year, end_dt.year + 1))
-
-        all_min_files = self._parquet_list("min_k", years)
-        min_files = [
-            f for f in all_min_files if any(f"_{m}." in f for m in markets)
-        ]
-        if not min_files:
-            raise FileNotFoundError(f"No min_k files matched markets={markets}, years={years}")
-
-        market_sql = ", ".join(f"'{m}'" for m in markets)
-        bar_filter = "AND substr(date, 12, 5) > '09:30'" if exclude_0930 else ""
-
-        sql = f"""
-        WITH m AS (
-            SELECT
-                market,
-                code,
-                substr(date, 1, 10) AS dt_str,
-                substr(date, 12, 5) AS hm,
-                open / 1000.0 AS o,
-                close / 1000.0 AS c,
-                volume / 10.0 AS v,
-                CAST(amount AS DOUBLE) AS a
-            FROM read_parquet({min_files!r})
-            WHERE market IN ({market_sql})
-              AND substr(date, 1, 10) BETWEEN '{load_start.isoformat()}' AND '{end_dt.isoformat()}'
-              {bar_filter}
-        ),
-        daily AS (
-            SELECT
-                market,
-                code,
-                dt_str,
-                sum(a) / NULLIF(sum(v), 0) AS raw_vwap,
-                stddev_samp((c - o) / NULLIF(o, 0)) AS intra_ret_vol,
-                corr(c, v) AS intra_pv_corr,
-                sum(CASE WHEN hm <= '10:00' THEN a ELSE 0.0 END) / NULLIF(sum(a), 0) AS open30_amt_ratio,
-                sum(CASE WHEN hm >= '14:30' THEN a ELSE 0.0 END) / NULLIF(sum(a), 0) AS close30_amt_ratio
-            FROM m
-            GROUP BY market, code, dt_str
+        """向后兼容包装（供 stock_multifactor 等老策略复用）；委托纯 IO `run_min_k_chunked_sql`。"""
+        from research.core.intraday_engine import (
+            DEFAULT_MINK_V1_SPECS,
+            compile_intraday_sql,
+            intraday_output_schema,
         )
-        SELECT
-            code || '.' || market AS symbol,
-            CAST(dt_str AS DATE) AS dt,
-            raw_vwap,
-            intra_ret_vol,
-            intra_pv_corr,
-            open30_amt_ratio,
-            close30_amt_ratio
-        FROM daily
-        """
 
-        con = self._connect()
-        try:
-            return pl.from_arrow(con.sql(sql).to_arrow_table())
-        finally:
-            con.close()
+        specs = tuple(feature_specs) if feature_specs is not None else DEFAULT_MINK_V1_SPECS
+        out_schema = intraday_output_schema(specs)
+        return self.run_min_k_chunked_sql(
+            lambda chunk_files, load_start, end_dt, use_target_syms_table: compile_intraday_sql(
+                specs,
+                chunk_files=chunk_files,
+                markets=markets,
+                load_start=load_start,
+                end_dt=end_dt,
+                exclude_0930=exclude_0930,
+                use_target_syms_table=use_target_syms_table,
+            ),
+            start_date=start_date,
+            end_date=end_date,
+            markets=markets,
+            warmup_days=warmup_days,
+            symbols=symbols,
+            out_schema=out_schema,
+            chunk_months=chunk_months,
+            memory_limit=memory_limit,
+            threads=threads,
+            temp_directory=temp_directory,
+        )
 
     def load_etf_daily_panel(
         self,

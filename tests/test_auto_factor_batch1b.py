@@ -16,10 +16,10 @@ if str(REPO_ROOT) not in sys.path:
 
 
 class TestAutoFactorBatch1BStdlib(unittest.TestCase):
-    """纯标准库测试（无 Polars 环境亦可直接运行）。"""
+    """纯标准库测试（跨平台通用）。"""
 
     def test_config_is_oos_non_overlap_and_csi1000(self) -> None:
-        cfg_path = REPO_ROOT / "research" / "configs" / "auto_factor_v1.json"
+        cfg_path = REPO_ROOT / "research" / "configs" / "auto_factor_v3_unified.json"
         self.assertTrue(cfg_path.exists())
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         self.assertEqual(cfg["universe"]["index_code"], "000852.XSHG")
@@ -90,7 +90,7 @@ class TestAutoFactorBatch1BStdlib(unittest.TestCase):
             log_path = tmp_dir / "llm_calls.jsonl"
             client = LLMClient(
                 LLMConfig(
-                    base_url="http://127.0.0.1:8000/v1",
+                    base_url="http://127.0.0.1:13425/v1",
                     api_key=secret_token,
                     model="deepseek-chat",
                     min_interval_s=0.0,
@@ -138,7 +138,7 @@ class TestAutoFactorBatch1BStdlib(unittest.TestCase):
         from research.auto_factor.common.trajectory import (
             append_record,
             build_trajectory_record,
-            format_feedback_context,
+            format_feedback_context_v2,
             get_resume_state,
             save_config_snapshot,
         )
@@ -185,19 +185,19 @@ class TestAutoFactorBatch1BStdlib(unittest.TestCase):
             self.assertEqual(len(state.accepted_records), 1)
             self.assertEqual(len(state.failed_records), 1)
 
-            ctx = format_feedback_context([*state.accepted_records, *state.failed_records])
+            ctx = format_feedback_context_v2([*state.accepted_records, *state.failed_records])
             self.assertIn("neg(ret_1d)", ctx)
             self.assertIn("weak_rank_ic", ctx)
 
 
-@unittest.skipUnless(importlib.util.find_spec("polars") is not None, "polars required for fast_eval tests")
+@unittest.skipUnless(importlib.util.find_spec("polars") is not None, "polars required for panel_loader tests")
 class TestAutoFactorBatch1BPolars(unittest.TestCase):
-    """Polars PIT 成分股对齐与极简快评测试。"""
+    """Polars PIT 成分股对齐测试（需要 Polars）。"""
 
     def test_pit_index_membership_is_strictly_causal(self) -> None:
         import polars as pl
 
-        from research.auto_factor.common.fast_eval import attach_pit_index_membership, normalize_member_symbol
+        from research.auto_factor.common.panel_loader import attach_pit_index_membership, normalize_member_symbol
 
         dates = [date(2024, 1, 2) + timedelta(days=i) for i in range(10)]
         panel = pl.DataFrame(
@@ -240,53 +240,6 @@ class TestAutoFactorBatch1BPolars(unittest.TestCase):
         self.assertFalse(d3)
         self.assertTrue(d4)
         self.assertFalse(d8)
-
-    def test_fast_eval_and_batch_drop_rejected_cols(self) -> None:
-        import numpy as np
-        import polars as pl
-
-        from research.auto_factor.common.fast_eval import evaluate_candidate_fast, evaluate_dsl_batch_fast
-        from research.auto_factor.common.lookahead_guard import build_synthetic_ohlcv_panel
-
-        panel, dates = build_synthetic_ohlcv_panel(n_stocks=24, n_days=120, seed=123, include_min_k=False)
-        # 构造强预测前向收益与一个正相关因子、一个重复因子、一个低覆盖因子
-        rng = np.random.default_rng(123)
-        panel = panel.with_columns(
-            pl.lit(True).alias("in_index"),
-            (
-                0.5 * (pl.col("ret_1d").fill_null(0.0) * -1.0)
-                + pl.Series("_eps", rng.normal(0.0, 0.001, size=panel.height))
-            ).alias("_fast_fwd_ret"),
-        )
-        panel = panel.with_columns(
-            (-pl.col("ret_1d").fill_null(0.0)).alias("good_f"),
-            (-pl.col("ret_1d").fill_null(0.0) * 1.01).alias("dup_f"),
-            pl.when(pl.col("dt") > dates[100]).then(pl.col("ret_1d")).otherwise(None).alias("sparse_f"),
-        )
-
-        m_good = evaluate_candidate_fast(panel, "good_f", min_abs_rank_ic=0.05)
-        self.assertTrue(m_good["passed"], m_good)
-        self.assertGreater(m_good["mean_rank_ic"], 0.3)
-        self.assertGreater(m_good["ls_ann_ret"], 0.0)
-
-        m_dup = evaluate_candidate_fast(panel, "dup_f", pool_cols=["good_f"], max_pool_corr=0.70)
-        self.assertFalse(m_dup["passed"])
-        self.assertTrue(any("high_corr" in r for r in m_dup["fail_reasons"]))
-
-        m_sparse = evaluate_candidate_fast(panel, "sparse_f", min_coverage=0.80)
-        self.assertFalse(m_sparse["passed"])
-        self.assertTrue(any("low_coverage" in r for r in m_sparse["fail_reasons"]))
-
-        # evaluate_dsl_batch_fast 只保留通过的列（signed_pow 保持单调排序，与原列 Rank 相关为 1.0）
-        results, out_df = evaluate_dsl_batch_fast(
-            panel,
-            {"cand_a": "neg(ret_1d)", "cand_dup": "signed_pow(neg(ret_1d), 2.0)"},
-            cfg={"fast_eval": {"min_abs_rank_ic": 0.25, "max_pool_corr": 0.70}},
-            allow_min_k=False,
-        )
-        self.assertEqual(len(results), 2)
-        self.assertIn("cand_a", out_df.columns)
-        self.assertNotIn("cand_dup", out_df.columns)
 
 
 if __name__ == "__main__":

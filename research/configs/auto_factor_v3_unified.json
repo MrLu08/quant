@@ -1,5 +1,5 @@
 {
-  "experiment": "auto_factor_csi1000_v2",
+  "experiment": "auto_factor_csi1000_v3_unified",
   "window": {
     "start_date": "2021-01-04",
     "is_end": "2025-12-31",
@@ -8,16 +8,21 @@
     "warmup_days": 90
   },
   "universe": {
-    "id": "csi1000_pit_v2",
+    "id": "csi1000_pit_v3_unified",
     "index_code": "000852.XSHG",
     "markets": ["SH", "SZ"],
     "exclude_st": false,
     "use_pit_st": true,
     "min_listed_days": 60,
-    "min_amt_ma20": 0.0,
-    "load_min_k": false,
+    "load_min_k": true,
+    "min_k_float32_cache": true,
+    "exclude_0930": true,
+    "min_k_chunk_months": 1,
+    "min_k_memory_limit": "4GB",
+    "min_k_threads": 8,
     "load_sw_l1": true,
-    "load_valuation_daily": true
+    "load_valuation_daily": true,
+    "load_fund_flow_daily": true
   },
   "preprocess": {
     "id": "mad5_ols_swl1_logcircmv_zscore",
@@ -30,7 +35,7 @@
     "max_depth": 7,
     "max_nodes": 20,
     "max_similarity": 0.75,
-    "allow_min_k": false
+    "allow_min_k": true
   },
   "pure_eval": {
     "holding_days": 5,
@@ -38,8 +43,11 @@
     "one_way_cost": 0.0015,
     "min_coverage": 0.85,
     "min_retention": 0.60,
+    "min_cs_std": 1e-6,
     "core_min_o2o_ric": 0.020,
     "core_min_mono": 0.50,
+    "core_min_long_ex": 0.025,
+    "core_min_q10_minus_q5": 0.0,
     "core_require_net_long_pos": false,
     "core_require_worst_phase_pos": true,
     "satellite_min_o2o_ric": 0.012,
@@ -49,23 +57,41 @@
     "half_life_max_lag": 20
   },
   "engine": {
-    "eval_mode": "pure_v2",
-    "conversation_mode": "multi_turn",
     "enable_tede_pruning": true,
-    "rounds": 5,
-    "batch_size": 10,
+    "rounds": 4,
+    "batch_size": 15,
     "temperature": 0.4,
     "max_output_tokens": 128000,
-    "max_feedback_accepted": 16,
-    "max_feedback_failed": 12
+    "max_feedback_accepted": 24,
+    "max_feedback_failed": 16
   },
   "gp_refine": {
     "enabled": true,
-    "population_size": 32,
-    "generations": 5,
-    "max_evals": 160,
+    "population_size": 40,
+    "generations": 6,
+    "max_evals": 240,
+    "crossover_prob": 0.42,
+    "param_mut_prob": 0.20,
+    "op_hoist_mut_prob": 0.33,
+    "sign_flip_prob": 0.05,
+    "immigration_ratio": 0.10,
     "hof_size": 20,
-    "post_llm_rounds": 1,
+    "hof_max_corr": 0.75,
+    "hof_stopping_corr": 0.78,
+    "hof_prune_ratio": 0.25,
+    "post_llm_rounds": 2,
+    "fitness_ic_weight": 0.35,
+    "fitness_long_ex_weight": 0.30,
+    "fitness_net_long_ex_weight": 0.35,
+    "fitness_icir_weight": 0.15,
+    "fitness_long_ex_cap": 0.12,
+    "fitness_net_long_ex_cap": 0.10,
+    "fitness_net_long_ex_floor": -0.04,
+    "fitness_inversion_penalty": 0.50,
+    "fitness_turnover_threshold": 0.30,
+    "fitness_turnover_penalty": 0.04,
+    "fitness_corr_threshold": 0.55,
+    "fitness_corr_penalty": 0.18,
     "seed": 42
   },
   "llm": {
@@ -73,11 +99,11 @@
     "api_key_env": "AUTOFACTOR_LLM_API_KEY",
     "model_env": "AUTOFACTOR_LLM_MODEL",
     "default_model": "deepseek-chat",
-    "reasoning_effort": "max",
-    "timeout_s": 450,
+    "reasoning_effort": "high",
+    "timeout_s": 600,
     "min_interval_s": 1.5,
     "max_retries": 2,
-    "max_calls_per_run": 80,
-    "max_total_tokens_per_run": 5000000
+    "max_calls_per_run": 120,
+    "max_total_tokens_per_run": 15000000
   }
 }

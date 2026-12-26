@@ -1,8 +1,8 @@
 """研报知识蒸馏（Pdf2Fac）：零依赖 PDF 抽取、JSONL/JSON 种子治理与正式因子库对齐。
 
-纯标准库实现：
+纯标准库实现，跨平台通用：
 - macOS 默认通过 `/usr/bin/osascript -l JavaScript` 调用系统原生 `PDFKit` 抽取正文，
-  回退 `/usr/bin/swift -` 或 `pdftotext`；Linux 优先使用 `pdftotext`；
+  回退 `/usr/bin/swift -` 或 `pdftotext`；Linux 环境优先使用 `pdftotext`；
 - 校验每张 Seed Card 的 6 个蒸馏核心字段、对齐 `factors.jsonl` 的治理字段
   （`version`, `name_cn`, `asset_class`, `paradigm`, `expected_sign`, `freq`, `data_deps`, `tags`, `created_at`）、
   DSL 合法性（`ast_guard` 4 关）与语义非重复（`pruner`）；
@@ -24,14 +24,16 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from research.auto_factor.common.llm_client import DEFAULT_SECRETS_PATH
 from research.auto_factor.common.trajectory import atomic_write_text, load_records
 from research.auto_factor.formula_miner.ast_guard import (
     DSLNode,
+    extract_intra_calls,
     extract_required_fields,
     parse_dsl,
     validate_formula,
 )
-from research.auto_factor.formula_miner.dsl import FIELD_SPECS, format_dsl_prompt_reference
+from research.auto_factor.formula_miner.dsl import format_dsl_prompt_reference
 from research.auto_factor.formula_miner.pruner import (
     ECONOMIC_FAMILIES,
     check_semantic_duplicate,
@@ -42,7 +44,7 @@ from research.auto_factor.formula_miner.pruner import (
 )
 from research.factors.store import VALID_ASSET_CLASSES, VALID_PARADIGMS
 
-DEFAULT_SEED_CARDS_PATH = Path(__file__).resolve().parent / "seed_cards.jsonl"
+DEFAULT_SEED_CARDS_PATH = Path(__file__).resolve().parent / "seed_cards_v3.jsonl"
 
 SEED_CARD_REQUIRED_FIELDS: tuple[str, ...] = (
     "seed_id",
@@ -79,12 +81,21 @@ _ADJ_PRICE_OR_RET_FIELDS: frozenset[str] = frozenset(
         "adj_high",
         "adj_low",
         "adj_close",
-        "ret_1d",
-        "overnight_ret",
-        "intraday_ret",
-        "clv",
     }
 )
+_DAY_K_FIELDS: frozenset[str] = frozenset(
+    {
+        "adj_open",
+        "adj_high",
+        "adj_low",
+        "adj_close",
+        "volume",
+        "amount",
+        "circ_mv",
+    }
+)
+_VALUATION_FIELDS: frozenset[str] = frozenset({"turn", "circ_mv"})
+_FUND_FLOW_FIELDS: frozenset[str] = frozenset({"buy_value", "sell_value"})
 
 _SEED_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_]{1,47}$")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
@@ -332,18 +343,23 @@ def infer_data_deps_and_freq(
     *,
     allow_min_k: bool = True,
 ) -> tuple[list[str], str]:
-    """从 DSL 表达式 AST 自动推导底层数据依赖 `data_deps` 与频率 `freq`。"""
-    node = parse_dsl(expr_or_node, allow_min_k=allow_min_k) if isinstance(expr_or_node, str) else expr_or_node
+    """从统一 DSL 表达式 AST 自动推导底层数据依赖 `data_deps` 与频率 `freq`。"""
+    node = parse_dsl(expr_or_node, allow_min_k=bool(allow_min_k)) if isinstance(expr_or_node, str) else expr_or_node
     fields = extract_required_fields(node)
-    uses_min_k = any(FIELD_SPECS[f].requires_min_k for f in fields if f in FIELD_SPECS)
+    uses_min_k = bool(extract_intra_calls(node))
     uses_adj_price = bool(fields & _ADJ_PRICE_OR_RET_FIELDS)
 
     deps: list[str] = []
     if uses_min_k:
         deps.append("raw/min_k")
-    deps.append("raw/day_k")
+    if fields & _DAY_K_FIELDS:
+        deps.append("raw/day_k")
     if uses_adj_price:
         deps.append("raw/stock_adj_factor")
+    if fields & _VALUATION_FIELDS:
+        deps.append("raw/valuation_daily")
+    if fields & _FUND_FLOW_FIELDS:
+        deps.append("raw/fund_flow_daily")
     deps.append("raw/stock_directory")
 
     freq = "min1_agg" if uses_min_k else "daily"
@@ -397,8 +413,9 @@ def validate_seed_card(
     existing_exprs: Sequence[str] = (),
     existing_records: Sequence[Mapping[str, Any]] = (),
     allow_min_k: bool = False,
-    max_depth: int = 5,
-    max_nodes: int = 15,
+    require_min_k_fields: bool = False,
+    max_depth: int = 7,
+    max_nodes: int = 20,
     max_similarity: float = 0.75,
 ) -> SeedCardValidationResult:
     """校验单张研报种子卡片（Schema + 治理对齐字段 + AST 4 关 + 语义去重 + 家族核验）。"""
@@ -488,6 +505,9 @@ def validate_seed_card(
             )
 
         inferred_deps, inferred_freq = infer_data_deps_and_freq(node, allow_min_k=allow_min_k)
+        if require_min_k_fields:
+            if not extract_intra_calls(node):
+                errors.append("Formula must reference at least one intra_* intraday operator")
         if "freq" in card and card.get("freq") is not None and str(card.get("freq")).strip() != inferred_freq:
             errors.append(f"freq={card.get('freq')!r} mismatches AST-inferred freq={inferred_freq!r}")
 
@@ -501,6 +521,10 @@ def validate_seed_card(
                     errors.append("AST uses min_k fields so 'data_deps' must include 'raw/min_k'")
                 if "raw/stock_adj_factor" in inferred_deps and "raw/stock_adj_factor" not in dep_set:
                     errors.append("AST uses adjusted price/return fields so 'data_deps' must include 'raw/stock_adj_factor'")
+                if "raw/valuation_daily" in inferred_deps and "raw/valuation_daily" not in dep_set:
+                    errors.append("AST uses turn/circ_mv fields so 'data_deps' must include 'raw/valuation_daily'")
+                if "raw/fund_flow_daily" in inferred_deps and "raw/fund_flow_daily" not in dep_set:
+                    errors.append("AST uses buy_value/sell_value fields so 'data_deps' must include 'raw/fund_flow_daily'")
     except ValueError:
         pass
 
@@ -521,8 +545,9 @@ def validate_seed_cards(
     cards: Sequence[Mapping[str, Any]],
     *,
     allow_min_k: bool = False,
-    max_depth: int = 5,
-    max_nodes: int = 15,
+    require_min_k_fields: bool = False,
+    max_depth: int = 7,
+    max_nodes: int = 20,
     max_similarity: float = 0.75,
 ) -> tuple[list[dict[str, Any]], list[SeedCardValidationResult]]:
     """逐条校验一批研报种子卡片并执行跨卡片唯一性、骨架与语义查重。"""
@@ -538,6 +563,7 @@ def validate_seed_cards(
             existing_exprs=existing_exprs,
             existing_records=existing_records,
             allow_min_k=allow_min_k,
+            require_min_k_fields=require_min_k_fields,
             max_depth=max_depth,
             max_nodes=max_nodes,
             max_similarity=max_similarity,
@@ -602,8 +628,8 @@ def load_seed_cards(
     *,
     validate: bool = True,
     allow_min_k: bool = False,
-    max_depth: int = 5,
-    max_nodes: int = 15,
+    max_depth: int = 7,
+    max_nodes: int = 20,
     max_similarity: float = 0.75,
 ) -> list[dict[str, Any]]:
     """从 `.jsonl`（主格式）或 `.json`（兼容格式）读取研报种子卡片。"""
@@ -700,8 +726,9 @@ def build_distill_messages(
     report_source: str,
     target_count: int = 4,
     allow_min_k: bool = False,
-    max_depth: int = 5,
-    max_nodes: int = 15,
+    require_min_k_fields: bool = False,
+    max_depth: int = 7,
+    max_nodes: int = 20,
 ) -> list[dict[str, str]]:
     """构造用于大模型自动化提炼研报因子的提示词。"""
     dsl_ref = format_dsl_prompt_reference(
@@ -711,20 +738,36 @@ def build_distill_messages(
     )
     families_str = ", ".join(ECONOMIC_FAMILIES)
     sys_msg = (
-        "You are a senior quantitative researcher distilling equity research reports into strict DSL alpha factors.\n"
+        "You are a senior quantitative researcher distilling equity research reports into strict unified v3 DSL alpha factors "
+        "(10 pure raw daily fields + 42 strictly causal operators).\n"
         "Translate the report's core economic insights into faithful, strictly causal DSL expressions.\n"
         "You MUST use ONLY the allowed fields, operators, windows, and powers below.\n\n"
         f"{dsl_ref}\n"
         f"Allowed `family` values: {families_str}.\n"
+        "`seed_id` must match `^[a-z0-9][a-z0-9_]{1,47}$` (lowercase letters, digits, underscores; include a short source prefix to avoid collisions).\n"
         "Output ONLY a valid JSON array of objects, each with EXACTLY these 6 string fields:\n"
         '[{"seed_id": "short_snake_id", "report_source": "...", "family": "...", '
         '"hypothesis": "1-2 concise sentences", "expr": "DSL_FORMULA", '
         '"dsl_approximation_note": "how the DSL approximates the original report construct"}]'
     )
+    if allow_min_k and require_min_k_fields:
+        min_k_focus = (
+            "\nIMPORTANT: Intraday reduction operators `intra_*(sess, filt)` are ENABLED. Every distilled seed card "
+            "MUST reference at least one `intra_*(sess, filt)` operator, optionally combined with daily raw fields.\n"
+        )
+    elif allow_min_k:
+        min_k_focus = (
+            "\nNOTE: Intraday reduction operators `intra_*(sess, filt)` are ENABLED alongside daily raw fields "
+            "(OHLCVA, `turn`, `circ_mv`, `buy_value`, `sell_value`). Freely choose bare `intra_*`, smoothed `ts_*(intra_*, d)`, "
+            "cross-frequency interactions, or pure daily formulas — whichever is most faithful to the report's core mechanism.\n"
+        )
+    else:
+        min_k_focus = ""
     user_msg = (
         f"Report source: {report_source}\n"
         f"Distill {int(target_count)} distinct, high-fidelity DSL seed cards from the report excerpt below. "
-        "Choose economically sound signs (expected positive Q10 LongEx after 31 SW-L1 + log_circ_mv neutralization).\n\n"
+        "Choose economically sound signs (expected positive Q10 LongEx after 31 SW-L1 + log_circ_mv neutralization).\n"
+        f"{min_k_focus}\n"
         f"### Report Excerpt\n{report_text}"
     )
     return [
@@ -738,8 +781,9 @@ def merge_seed_cards(
     new_cards: Sequence[Mapping[str, Any]],
     *,
     allow_min_k: bool = False,
-    max_depth: int = 5,
-    max_nodes: int = 15,
+    require_min_k_fields: bool = False,
+    max_depth: int = 7,
+    max_nodes: int = 20,
     max_similarity: float = 0.75,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[SeedCardValidationResult]]:
     """将新蒸馏的 Seed Cards 增量合入既有种子库（跨池 ID/骨架/语义联合去重）。"""
@@ -769,6 +813,7 @@ def merge_seed_cards(
             existing_exprs=existing_exprs,
             existing_records=existing_records,
             allow_min_k=allow_min_k,
+            require_min_k_fields=require_min_k_fields,
             max_depth=max_depth,
             max_nodes=max_nodes,
             max_similarity=max_similarity,
@@ -804,48 +849,50 @@ def merge_seed_cards(
     return merged, newly_accepted, new_results
 
 
-def distill_pdf_with_llm(
-    pdf_path: Path | str,
+def _slugify_seed_id(raw_id: str, fallback: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "_", str(raw_id or "").strip().lower()).strip("_")[:48].rstrip("_")
+    if len(slug) < 2:
+        return fallback
+    if not slug[0].isalnum():
+        slug = f"s_{slug}"[:48].rstrip("_")
+    return slug
+
+
+def distill_text_with_llm(
+    report_text: str,
     llm_client: Any,
     *,
-    report_source: str | None = None,
+    report_source: str,
     target_count: int = 4,
-    start_page: int | None = None,
-    end_page: int | None = None,
-    max_pages: int | None = 16,
     max_chars: int = 24000,
     allow_min_k: bool = False,
+    require_min_k_fields: bool = False,
     temperature: float = 0.2,
-    max_tokens: int = 16384,
+    max_tokens: int = 65536,
     existing_cards: Sequence[Mapping[str, Any]] = (),
-    max_depth: int = 5,
-    max_nodes: int = 15,
+    max_depth: int = 7,
+    max_nodes: int = 20,
     max_similarity: float = 0.75,
 ) -> list[dict[str, Any]]:
-    """端到端调用 LLM 将单篇 PDF 研报（支持指定页码区间与跨库去重）蒸馏为 Seed Cards。"""
-    pdf = Path(pdf_path)
-    src = report_source or pdf.stem
-    raw_text = extract_pdf_text(
-        pdf,
-        start_page=start_page,
-        end_page=end_page,
-        max_pages=max_pages if end_page is None else None,
-    )
-    excerpt = raw_text[: int(max_chars)]
+    """端到端调用 LLM 将单篇研报纯文本蒸馏为通过统一 DSL 校验与跨库去重的 Seed Cards。"""
+    src = str(report_source or "report").strip()
+    excerpt = str(report_text or "")[: int(max_chars)]
     messages = build_distill_messages(
         excerpt,
         report_source=src,
         target_count=target_count,
         allow_min_k=allow_min_k,
+        require_min_k_fields=require_min_k_fields,
         max_depth=max_depth,
         max_nodes=max_nodes,
     )
+    stage_slug = re.sub(r"[^a-zA-Z0-9_]+", "_", src)[:24].strip("_") or "report"
     parsed, _ = llm_client.chat_json(
         messages,
         temperature=temperature,
         max_tokens=max_tokens,
         round_id=0,
-        stage=f"pdf_distill_{pdf.stem[:24]}",
+        stage=f"pdf_distill_{stage_slug}",
     )
     if isinstance(parsed, Mapping):
         raw_items = parsed.get("cards") or parsed.get("factors") or [parsed]
@@ -861,8 +908,7 @@ def distill_pdf_with_llm(
         card = {field: str(item.get(field) or "").strip() for field in SEED_CARD_REQUIRED_FIELDS}
         if not card["report_source"]:
             card["report_source"] = src
-        if not card["seed_id"]:
-            card["seed_id"] = f"seed_{idx:02d}"
+        card["seed_id"] = _slugify_seed_id(card["seed_id"], f"seed_{idx:02d}")
         normalized.append(card)
 
     if existing_cards:
@@ -870,6 +916,7 @@ def distill_pdf_with_llm(
             existing_cards,
             normalized,
             allow_min_k=allow_min_k,
+            require_min_k_fields=require_min_k_fields,
             max_depth=max_depth,
             max_nodes=max_nodes,
             max_similarity=max_similarity,
@@ -879,11 +926,57 @@ def distill_pdf_with_llm(
     accepted, _ = validate_seed_cards(
         normalized,
         allow_min_k=allow_min_k,
+        require_min_k_fields=require_min_k_fields,
         max_depth=max_depth,
         max_nodes=max_nodes,
         max_similarity=max_similarity,
     )
     return accepted
+
+
+def distill_pdf_with_llm(
+    pdf_path: Path | str,
+    llm_client: Any,
+    *,
+    report_source: str | None = None,
+    target_count: int = 4,
+    start_page: int | None = None,
+    end_page: int | None = None,
+    max_pages: int | None = 16,
+    max_chars: int = 24000,
+    allow_min_k: bool = False,
+    require_min_k_fields: bool = False,
+    temperature: float = 0.2,
+    max_tokens: int = 65536,
+    existing_cards: Sequence[Mapping[str, Any]] = (),
+    max_depth: int = 7,
+    max_nodes: int = 20,
+    max_similarity: float = 0.75,
+) -> list[dict[str, Any]]:
+    """端到端调用 LLM 将单篇 PDF 研报（支持指定页码区间与跨库去重）蒸馏为 Seed Cards。"""
+    pdf = Path(pdf_path)
+    src = report_source or pdf.stem
+    raw_text = extract_pdf_text(
+        pdf,
+        start_page=start_page,
+        end_page=end_page,
+        max_pages=max_pages if end_page is None else None,
+    )
+    return distill_text_with_llm(
+        raw_text,
+        llm_client,
+        report_source=src,
+        target_count=target_count,
+        max_chars=max_chars,
+        allow_min_k=allow_min_k,
+        require_min_k_fields=require_min_k_fields,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        existing_cards=existing_cards,
+        max_depth=max_depth,
+        max_nodes=max_nodes,
+        max_similarity=max_similarity,
+    )
 
 
 def _record_abs_ic(rec: Mapping[str, Any] | None) -> float:
@@ -1146,13 +1239,13 @@ def _load_dsl_limits(
     *,
     allow_min_k_flag: bool = False,
 ) -> tuple[bool, int, int, float]:
-    """从配置 JSON 读取 DSL 复杂度与特征开关限额；配置不存在时回退安全默认值。"""
+    """从配置 JSON 读取统一 DSL 复杂度与分钟算子开关限额；配置不存在时回退安全默认值。"""
     cfg_p = Path(config_path) if config_path else None
     cfg = json.loads(cfg_p.read_text(encoding="utf-8")) if (cfg_p is not None and cfg_p.exists()) else {}
     dsl_cfg = cfg.get("dsl") or {}
-    allow_mk = bool(allow_min_k_flag or dsl_cfg.get("allow_min_k", False))
-    max_depth = int(dsl_cfg.get("max_depth", 5))
-    max_nodes = int(dsl_cfg.get("max_nodes", 15))
+    allow_mk = bool(dsl_cfg.get("allow_min_k", False)) or bool(allow_min_k_flag)
+    max_depth = int(dsl_cfg.get("max_depth", 7))
+    max_nodes = int(dsl_cfg.get("max_nodes", 20))
     max_sim = float(dsl_cfg.get("max_similarity", 0.75))
     return allow_mk, max_depth, max_nodes, max_sim
 
@@ -1163,19 +1256,21 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--page-range", default=None, help="1-based inclusive page range, e.g. 4-14 or 7.")
     parser.add_argument("--max-pages", type=int, default=None, help="Maximum pages to extract.")
     parser.add_argument("--backend", default="auto", choices=("auto", "osascript", "swift", "pdftotext"))
-    parser.add_argument("--validate", default=None, help="Validate a seed_cards.jsonl or .json file.")
+    parser.add_argument("--validate", default=None, help="Validate a seed_cards_v3.jsonl or .json file.")
     parser.add_argument("--distill", default=None, help="Distill a local PDF report into DSL seed cards via LLM.")
+    parser.add_argument("--from-text", default=None, help="Distill an already-extracted UTF-8 report text file via LLM.")
     parser.add_argument("--report-source", default=None, help="Explicit report_source label for --distill.")
     parser.add_argument("--target-count", type=int, default=4, help="Target seed count for --distill.")
     parser.add_argument("--max-chars", type=int, default=24000, help="Max extracted characters sent to LLM.")
-    parser.add_argument("--config", default="research/configs/auto_factor_v2.json", help="Config JSON with llm/dsl settings.")
-    parser.add_argument("--secrets", default=".secrets.env", help="Secrets env path for LLM.")
+    parser.add_argument("--config", default="research/configs/auto_factor_v3_unified.json", help="Config JSON with llm/dsl settings.")
+    parser.add_argument("--secrets", default=str(DEFAULT_SECRETS_PATH), help="Secrets env path for LLM.")
     parser.add_argument("--merge-into", default=None, help="Atomically merge --distill results into this JSONL/JSON.")
     parser.add_argument("--dry-run", action="store_true", help="Do not write --merge-into; print JSON preview only.")
     parser.add_argument("--audit-trajectory", default=None, help="Audit seed hit/fail attribution from trajectory.jsonl.")
-    parser.add_argument("--seed-cards", default=str(DEFAULT_SEED_CARDS_PATH), help="Seed cards JSONL/JSON for --audit-trajectory.")
+    parser.add_argument("--seed-cards", default=None, help="Seed cards JSONL/JSON for --audit-trajectory.")
     parser.add_argument("--json", action="store_true", help="Output JSON instead of Markdown for --audit-trajectory.")
     parser.add_argument("--allow-min-k", action="store_true", help="Allow min_k fields during validation/distill.")
+    parser.add_argument("--require-min-k-fields", action="store_true", help="Require every seed card to reference >=1 min_k field.")
     args = parser.parse_args(argv)
 
     start_page: int | None = None
@@ -1203,6 +1298,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         accepted, results = validate_seed_cards(
             raw_cards,
             allow_min_k=allow_mk,
+            require_min_k_fields=args.require_min_k_fields,
             max_depth=max_depth,
             max_nodes=max_nodes,
             max_similarity=max_sim,
@@ -1230,10 +1326,17 @@ def main(argv: Sequence[str] | None = None) -> None:
         return
 
     if args.audit_trajectory:
+        seed_path = Path(args.seed_cards) if args.seed_cards else DEFAULT_SEED_CARDS_PATH
+        if not seed_path.exists():
+            print(
+                f"Seed cards file not found: {seed_path}. Please pass --seed-cards explicitly.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
         traj_path = Path(args.audit_trajectory)
         run_dir = traj_path.parent if traj_path.name == "trajectory.jsonl" else traj_path
         records = load_records(run_dir)
-        cards = load_seed_cards(args.seed_cards, validate=False)
+        cards = load_seed_cards(seed_path, validate=False)
         audit = summarize_seed_audit(cards, records)
         if args.json:
             print(json.dumps(audit, ensure_ascii=False, indent=2))
@@ -1241,10 +1344,11 @@ def main(argv: Sequence[str] | None = None) -> None:
             print(format_seed_audit_markdown(audit))
         return
 
-    if args.distill:
+    if args.distill or args.from_text:
         from research.auto_factor.common.llm_client import LLMClient, resolve_llm_config
 
         cfg = json.loads(Path(args.config).read_text(encoding="utf-8")) if Path(args.config).exists() else {}
+        max_out_tokens = int((cfg.get("engine") or {}).get("max_output_tokens", 65536))
         allow_mk, max_depth, max_nodes, max_sim = _load_dsl_limits(
             args.config,
             allow_min_k_flag=args.allow_min_k,
@@ -1263,26 +1367,47 @@ def main(argv: Sequence[str] | None = None) -> None:
 
         llm_cfg = resolve_llm_config(cfg.get("llm") or {}, secrets_path=args.secrets)
         client = LLMClient(llm_cfg, run_id="pdf_distill")
-        distilled = distill_pdf_with_llm(
-            args.distill,
-            client,
-            report_source=args.report_source,
-            target_count=args.target_count,
-            start_page=start_page,
-            end_page=end_page,
-            max_pages=args.max_pages if args.max_pages is not None else 16,
-            max_chars=args.max_chars,
-            allow_min_k=allow_mk,
-            existing_cards=existing,
-            max_depth=max_depth,
-            max_nodes=max_nodes,
-            max_similarity=max_sim,
-        )
+        if args.from_text:
+            txt_path = Path(args.from_text)
+            report_text = txt_path.read_text(encoding="utf-8")
+            distilled = distill_text_with_llm(
+                report_text,
+                client,
+                report_source=args.report_source or txt_path.stem,
+                target_count=args.target_count,
+                max_chars=args.max_chars,
+                allow_min_k=allow_mk,
+                require_min_k_fields=args.require_min_k_fields,
+                max_tokens=max_out_tokens,
+                existing_cards=existing,
+                max_depth=max_depth,
+                max_nodes=max_nodes,
+                max_similarity=max_sim,
+            )
+        else:
+            distilled = distill_pdf_with_llm(
+                args.distill,
+                client,
+                report_source=args.report_source,
+                target_count=args.target_count,
+                start_page=start_page,
+                end_page=end_page,
+                max_pages=args.max_pages if args.max_pages is not None else 16,
+                max_chars=args.max_chars,
+                allow_min_k=allow_mk,
+                require_min_k_fields=args.require_min_k_fields,
+                max_tokens=max_out_tokens,
+                existing_cards=existing,
+                max_depth=max_depth,
+                max_nodes=max_nodes,
+                max_similarity=max_sim,
+            )
         if args.merge_into and not args.dry_run and distilled:
             merged, _, _ = merge_seed_cards(
                 existing,
                 distilled,
                 allow_min_k=allow_mk,
+                require_min_k_fields=args.require_min_k_fields,
                 max_depth=max_depth,
                 max_nodes=max_nodes,
                 max_similarity=max_sim,

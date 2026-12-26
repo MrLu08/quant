@@ -1,6 +1,6 @@
-"""引擎 1：受限公式语言（DSL）+ AST 静态防衰减 + Polars 纯内存编译与演化。
+"""引擎 1：统一受限公式语言（DSL）+ AST 静态防衰减 + 双引擎纯内存编译与演化。
 
-采用惰性导出（PEP 562），确保无 Polars 环境下也可直接导入 `dsl` 与 `ast_guard`。
+采用惰性导出（PEP 562），确保无 Polars 环境（无 Polars 环境）也可直接导入 `dsl` 与 `ast_guard`。
 """
 
 from __future__ import annotations
@@ -9,17 +9,26 @@ from typing import Any
 
 _DSL_EXPORTS = frozenset(
     {
+        "ALLOWED_FILTERS",
+        "ALLOWED_LAG_WINDOWS",
+        "ALLOWED_PCT_CHG_WINDOWS",
         "ALLOWED_POWERS",
+        "ALLOWED_SESSIONS",
         "ALLOWED_WINDOWS",
         "Dimension",
         "FIELD_SPECS",
         "FORBIDDEN_FIELDS",
         "FieldSpec",
+        "INTRA_OP_NAMES",
         "OPERATOR_SPECS",
         "OpSpec",
+        "enumerate_valid_intra_calls",
         "format_dsl_prompt_reference",
         "get_allowed_fields",
+        "get_allowed_ops",
         "infer_op_dimension",
+        "intra_cache_col",
+        "is_valid_intra_call",
     }
 )
 _AST_EXPORTS = frozenset(
@@ -27,7 +36,11 @@ _AST_EXPORTS = frozenset(
         "DSLNode",
         "GuardResult",
         "canonical_skeleton",
+        "check_factor_hygiene",
+        "check_redundant_nesting",
+        "extract_intra_calls",
         "extract_required_fields",
+        "has_data_source",
         "parse_dsl",
         "structural_similarity",
         "subtree_skeletons",
@@ -38,7 +51,7 @@ _COMPILER_EXPORTS = frozenset(
     {
         "compile_and_eval_batch",
         "compile_and_eval_formula",
-        "ensure_derived_dsl_columns",
+        "diagnose_factor_quality",
     }
 )
 _PRUNER_EXPORTS = frozenset(

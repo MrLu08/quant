@@ -2,7 +2,7 @@
 
 > **文档定位**：帮助你在不落盘因子值的前提下，管好因子元信息、测试场景配置、六关体检标准与投研 SOP。  
 > **更新日期**：2026-12-15  
-> **设计原则**：奥卡姆剃刀（纯内存计算 + 纯标准库双 JSONL 台账 + 三层职责分离 + 通用统计内核与对称策略外壳）。
+> **设计原则**：奥卡姆剃刀（纯内存计算 + 纯标准库双 JSONL 台账 + 三层职责分离 + `pure_eval` v2.2 A1 全项目统一标尺，详见 [auto_factor_design.md](auto_factor_design.md)）。
 
 ---
 
@@ -32,7 +32,8 @@ quant/
 │   └── factor_research_guide.md            # 本文档：因子库结构、三层契约与六关体检 SOP
 ├── research/
 │   ├── core/
-│   │   └── data_loader.py                  # ① 数据层：DuckDB 内存直读 data/raw/*.parquet
+│   │   ├── data_loader.py                  # ① 数据层：DuckDB 内存直读 data/raw/*.parquet
+│   │   └── intraday_engine.py              #    Polars 向量化分块物化 140 个合法日内格点
 │   ├── factors/                            # ② 共享因子层（股票与 ETF 共用底座）
 │   │   ├── __init__.py                     #    PEP 562 惰性导出（无 Polars 时也能跑 store.py）
 │   │   ├── base.py                         #    FACTOR_REGISTRY + @register_factor + MAD / FWL OLS / Z-Score

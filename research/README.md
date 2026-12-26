@@ -7,13 +7,14 @@
 ```text
 research/
 ├── README.md                  # 本说明与数据口径约定
-├── core/                      # ① 数据层：只读 DuckDB 内存数据访问（data_loader.py）
+├── core/                      # ① 数据层：只读 DuckDB 内存数据访问（data_loader.py）与分钟特征分块物化引擎（intraday_engine.py）
 ├── factors/                   # ② 因子层：算子/预处理（base.py, classic_pv.py, etf_pv.py）+ 双表台账（factors.jsonl, factor_evals.jsonl, store.py）+ 6-Gate 纯因子评测（eval.py）
 ├── backtest/                  # ③ 回测层：AKQuant 撮合与绩效引擎（akquant_runner.py）
 ├── strategies/                # ④ 策略层（按策略家族组织）
 │   ├── stock_multifactor/     #   沪深股票横截面多因子（factor_lab.py, run.py）
 │   └── etf_rotation/          #   申万行业 ETF 轮动（factor_lab.py, run.py）
-└── configs/                   # 声明式实验配置（JSON）
+├── auto_factor/               # ⑤ LLM + 强类型 GP 自动化因子挖掘实验区（v3.1 统一架构，详见 ../docs/auto_factor_design.md）
+└── configs/                   # 声明式实验配置（JSON，含 auto_factor_v3_unified.json）
 ```
 
 - **单向依赖原则**：`core` ← `factors` ← `strategies`；`backtest` 为纯撮合引擎，不耦合 `factors` 与 `strategies`；`strategies` 负责先定标的池、频率、执行与风控框架，再统筹调用 `core + factors + backtest`。

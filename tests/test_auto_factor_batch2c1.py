@@ -16,30 +16,56 @@ if str(REPO_ROOT) not in sys.path:
 
 
 class TestAutoFactorBatch2C1Stdlib(unittest.TestCase):
-    """纯标准库测试（无 Polars 环境亦可直接运行）。"""
+    """纯标准库测试（跨平台通用）。"""
 
     def test_round1_receives_round0_feedback_and_seed_context(self) -> None:
-        from research.auto_factor.formula_miner.engine import build_round_messages
+        from research.auto_factor.formula_miner.engine import build_multiturn_messages
 
         # 无反馈且无种子上下文时，Round 1 仍走冷启动提示词
-        cold_msgs = build_round_messages(1, 10, eval_mode="pure_v2")
+        cold_msgs = build_multiturn_messages(1, 10, all_records=[])
         self.assertIn("covering all 5 distinct families", cold_msgs[1]["content"])
 
         # Round 0 种子直测完成后，Round 1 必须拿到反馈与研报假设，不能走冷启动
-        fb = "### Accepted Pool (IS Pure Eval: 31 SW L1 + log_circ_mv Neutralized, O2O T+1)\n- [CORE][SEED] `seed_01` = `cs_rank(ts_mean(ret_1d, 5))`"
-        seed_ctx = "### Distilled Research Report Seeds & Hypotheses (Explore & Refine)\n- `seed_01` [reversal_trend | report]: Hypothesis: test hyp"
-        warm_msgs = build_round_messages(
-            1,
-            10,
-            feedback_context=fb,
-            seed_context=seed_ctx,
-            eval_mode="pure_v2",
-        )
+        r0_records = [
+            {
+                "round_id": 0,
+                "source": "pdf_seed",
+                "factor_name": "seed_01",
+                "expr": "cs_rank(ts_mean(ts_pct_chg(adj_close, 1), 5))",
+                "passed": True,
+                "metrics": {
+                    "tier": "CORE",
+                    "family": "reversal_trend",
+                    "o2o_rank_ic": 0.04,
+                    "o2o_rank_icir": 2.5,
+                    "long_excess_ann_ret": 0.04,
+                    "monotonicity": 0.85,
+                    "max_abs_active_corr": 0.15,
+                },
+            }
+        ]
+        seed_cards = [
+            {
+                "seed_id": "seed_01",
+                "family": "reversal_trend",
+                "report_source": "report",
+                "hypothesis": "test hyp",
+                "expr": "cs_rank(ts_mean(ts_pct_chg(adj_close, 1), 5))",
+            },
+            {
+                "seed_id": "seed_02",
+                "family": "volatility_tail",
+                "report_source": "report",
+                "hypothesis": "untested seed hyp",
+                "expr": "neg(ts_std(ts_pct_chg(adj_close, 1), 20))",
+            },
+        ]
+        warm_msgs = build_multiturn_messages(1, 10, all_records=r0_records, seed_cards=seed_cards)
         user_txt = warm_msgs[1]["content"]
         self.assertIn("Based on the structured IS feedback below", user_txt)
         self.assertIn("Refine, fix, or combine the distilled research-report seeds", user_txt)
         self.assertIn("[CORE][SEED]", user_txt)
-        self.assertIn("Distilled Research Report Seeds", user_txt)
+        self.assertIn("Remaining Research Report Hypotheses", user_txt)
         self.assertNotIn("covering all 5 distinct families", user_txt)
 
     def test_resume_state_idempotent_after_round0_and_seed_tag(self) -> None:
@@ -110,8 +136,7 @@ class TestAutoFactorBatch2C1Stdlib(unittest.TestCase):
                 {
                     "experiment": "test",
                     "window": {"start_date": "2021-01-04", "is_end": "2025-12-31", "oos_start": "2026-01-01"},
-                    "universe": {"id": "csi1000_pit_v2", "index_code": "000852.XSHG"},
-                    "engine": {"eval_mode": "pure_v2"},
+                    "universe": {"id": "csi1000_pit_v3", "index_code": "000852.XSHG"},
                 },
                 records,
                 {"total_calls": 0, "ok_calls": 0, "total_tokens": 0, "total_latency_s": 0.0},
@@ -141,21 +166,45 @@ class TestAutoFactorBatch2C1Stdlib(unittest.TestCase):
         self.assertEqual(freq_vol, "daily")
         self.assertEqual(deps_vol, ["raw/day_k", "raw/stock_directory"])
 
-        deps_px, freq_px = infer_data_deps_and_freq("neg(cs_rank(ret_1d))")
+        deps_px, freq_px = infer_data_deps_and_freq("neg(cs_rank(ts_pct_chg(adj_close, 1)))")
         self.assertEqual(freq_px, "daily")
         self.assertEqual(deps_px, ["raw/day_k", "raw/stock_adj_factor", "raw/stock_directory"])
 
-        deps_mk, freq_mk = infer_data_deps_and_freq("cs_rank(ts_mean(intra_vwap_bias, 20))", allow_min_k=True)
+        deps_mk, freq_mk = infer_data_deps_and_freq("cs_rank(ts_mean(intra_vwap_bias(all_day, all), 20))", allow_min_k=True)
         self.assertEqual(freq_mk, "min1_agg")
-        self.assertEqual(deps_mk, ["raw/min_k", "raw/day_k", "raw/stock_directory"])
+        self.assertEqual(deps_mk, ["raw/min_k", "raw/stock_directory"])
 
+        deps_turn, freq_turn = infer_data_deps_and_freq("neg(cs_rank(ts_std(turn, 20)))")
+        self.assertEqual(freq_turn, "daily")
+        self.assertEqual(deps_turn, ["raw/valuation_daily", "raw/stock_directory"])
+
+        deps_ff, freq_ff = infer_data_deps_and_freq("safe_div(sub(buy_value, sell_value), circ_mv)")
+        self.assertEqual(freq_ff, "daily")
+        self.assertEqual(deps_ff, ["raw/day_k", "raw/valuation_daily", "raw/fund_flow_daily", "raw/stock_directory"])
+
+        bad_ff_card = {
+            "seed_id": "missing_ff_dep",
+            "report_source": "test",
+            "family": "volume_price",
+            "hypothesis": "missing valuation/fund_flow deps",
+            "expr": "safe_div(sub(buy_value, sell_value), circ_mv)",
+            "dsl_approximation_note": "none",
+            "data_deps": ["raw/day_k", "raw/stock_directory"],
+        }
+        bad_ff_res = validate_seed_card(bad_ff_card)
+        self.assertFalse(bad_ff_res.ok)
+        bad_ff_txt = " | ".join(bad_ff_res.errors)
+        self.assertIn("raw/valuation_daily", bad_ff_txt)
+        self.assertIn("raw/fund_flow_daily", bad_ff_txt)
+
+        r1 = "ts_pct_chg(adj_close, 1)"
         cards = [
             {
                 "seed_id": "valid_rev_01",
-                "report_source": "quant_literature_sample_01",
+                "report_source": "20260101-sample-price-regime",
                 "family": "reversal_trend",
                 "hypothesis": "路径调整反转提升多头超额。",
-                "expr": "sub(safe_div(ts_sum(ret_1d, 20), ts_sum(abs(ret_1d), 20)), cs_rank(ts_sum(ret_1d, 20)))",
+                "expr": f"sub(cs_rank(safe_div(ts_sum({r1}, 20), ts_sum(abs({r1}), 20))), cs_rank(ts_sum({r1}, 20)))",
                 "dsl_approximation_note": "用直接做差近似截面回归残差。",
             },
             {
@@ -163,7 +212,7 @@ class TestAutoFactorBatch2C1Stdlib(unittest.TestCase):
                 "report_source": "test",
                 "family": "reversal_trend",
                 "hypothesis": "",
-                "expr": "cs_rank(ret_1d)",
+                "expr": f"cs_rank({r1})",
                 "dsl_approximation_note": "missing hypothesis",
             },
             {
@@ -171,7 +220,7 @@ class TestAutoFactorBatch2C1Stdlib(unittest.TestCase):
                 "report_source": "test",
                 "family": "reversal_trend",
                 "hypothesis": "invalid seed_id format",
-                "expr": "cs_rank(ts_mean(ret_1d, 10))",
+                "expr": f"cs_rank(ts_mean({r1}, 10))",
                 "dsl_approximation_note": "none",
             },
             {
@@ -179,7 +228,7 @@ class TestAutoFactorBatch2C1Stdlib(unittest.TestCase):
                 "report_source": "test",
                 "family": "volume_price",
                 "hypothesis": "duplicate id",
-                "expr": "neg(ts_corr(ret_1d, volume, 20))",
+                "expr": f"neg(ts_corr({r1}, volume, 20))",
                 "dsl_approximation_note": "none",
             },
             {
@@ -187,7 +236,7 @@ class TestAutoFactorBatch2C1Stdlib(unittest.TestCase):
                 "report_source": "test",
                 "family": "reversal_trend",
                 "hypothesis": "semantic dup",
-                "expr": "cs_zscore(sub(safe_div(ts_mean(ret_1d, 10), ts_sum(abs(ret_1d), 10)), cs_rank(ts_mean(ret_1d, 10))))",
+                "expr": f"cs_zscore(sub(cs_rank(safe_div(ts_mean({r1}, 10), ts_sum(abs({r1}), 10))), cs_rank(ts_mean({r1}, 10))))",
                 "dsl_approximation_note": "same semantic skeleton with outer cs_zscore & ts_mean/ts_sum",
             },
             {
@@ -195,12 +244,12 @@ class TestAutoFactorBatch2C1Stdlib(unittest.TestCase):
                 "report_source": "test",
                 "family": "intraday_overnight",
                 "hypothesis": "min_k disabled by default",
-                "expr": "cs_rank(ts_mean(intra_vwap_bias, 20))",
+                "expr": "cs_rank(ts_mean(intra_vwap_bias(all_day, all), 20))",
                 "dsl_approximation_note": "requires allow_min_k",
             },
         ]
 
-        accepted, results = validate_seed_cards(cards, allow_min_k=False)
+        accepted, results = validate_seed_cards(cards, allow_min_k=False, max_depth=7, max_nodes=20)
         self.assertEqual(len(accepted), 1)
         self.assertEqual(accepted[0]["seed_id"], "valid_rev_01")
         self.assertEqual(accepted[0]["asset_class"], "cn_stock")
@@ -238,14 +287,14 @@ class TestAutoFactorBatch2C1Stdlib(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p_json = Path(tmp) / "tmp_seeds.json"
             save_seed_cards(p_json, accepted, metadata={"version": "test"})
-            reloaded_json = load_seed_cards(p_json, validate=True, allow_min_k=False)
+            reloaded_json = load_seed_cards(p_json, validate=True, allow_min_k=False, max_depth=7, max_nodes=20)
             self.assertEqual(reloaded_json, accepted)
 
             p_jsonl = Path(tmp) / "tmp_seeds.jsonl"
             save_seed_cards(p_jsonl, accepted)
             lines = [ln for ln in p_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
             self.assertEqual(len(lines), 1)
-            reloaded_jsonl = load_seed_cards(p_jsonl, validate=True, allow_min_k=False)
+            reloaded_jsonl = load_seed_cards(p_jsonl, validate=True, allow_min_k=False, max_depth=7, max_nodes=20)
             self.assertEqual(reloaded_jsonl, accepted)
 
         prompt_ctx = format_seed_context_for_prompt(
@@ -262,30 +311,64 @@ class TestAutoFactorBatch2C1Stdlib(unittest.TestCase):
             "",
         )
 
-        v2_cfg = json.loads((REPO_ROOT / "research" / "configs" / "auto_factor_v2.json").read_text(encoding="utf-8"))
-        self.assertEqual(v2_cfg["llm"]["reasoning_effort"], "max")
+        v3_cfg = json.loads((REPO_ROOT / "research" / "configs" / "auto_factor_v3_unified.json").read_text(encoding="utf-8"))
+        self.assertIn(v3_cfg["llm"]["reasoning_effort"], ("high", "max"))
 
-    def test_real_seed_cards_jsonl_valid_and_store_compatible(self) -> None:
+    def test_seed_cards_validator_with_unified_v3_dsl(self) -> None:
         from research.auto_factor.formula_miner.pdf_distill import (
-            DEFAULT_SEED_CARDS_PATH,
             build_factor_record_draft,
-            load_seed_cards,
             validate_seed_cards,
         )
         from research.auto_factor.formula_miner.pruner import ECONOMIC_FAMILIES
         from research.factors.store import _validate_factor_record
 
-        self.assertTrue(DEFAULT_SEED_CARDS_PATH.exists())
-        cards = load_seed_cards(DEFAULT_SEED_CARDS_PATH, validate=True, allow_min_k=False)
-        self.assertEqual(len(cards), 10)
-        _, results = validate_seed_cards(cards, allow_min_k=False)
-        self.assertTrue(all(r.ok and not r.warnings for r in results), results)
-        self.assertGreaterEqual(sum(1 for c in cards if c["family"] == "reversal_trend"), 2)
-        self.assertGreaterEqual(sum(1 for c in cards if c["family"] == "liquidity_volume"), 2)
-        self.assertEqual({c["family"] for c in cards}, set(ECONOMIC_FAMILIES))
-        self.assertEqual(len({c["family"] for c in cards}), 5)
-        for card in cards:
-            self.assertEqual(card["freq"], "daily")
+        cards = [
+            {
+                "seed_id": "u_rev_01",
+                "report_source": "test_v3",
+                "family": "reversal_trend",
+                "hypothesis": "20d reversal",
+                "expr": "neg(ts_pct_chg(adj_close, 20))",
+                "dsl_approximation_note": "exact",
+            },
+            {
+                "seed_id": "u_vol_01",
+                "report_source": "test_v3",
+                "family": "volatility_tail",
+                "hypothesis": "intraday vol of vol",
+                "expr": "neg(ts_std(intra_ret_vol(all_day, all), 20))",
+                "dsl_approximation_note": "exact",
+            },
+            {
+                "seed_id": "u_liq_01",
+                "report_source": "test_v3",
+                "family": "liquidity_volume",
+                "hypothesis": "amount ratio",
+                "expr": "neg(safe_div(amount, ts_mean(amount, 20)))",
+                "dsl_approximation_note": "exact",
+            },
+            {
+                "seed_id": "u_vp_01",
+                "report_source": "test_v3",
+                "family": "volume_price",
+                "hypothesis": "smart money spread",
+                "expr": "ts_mean(sub(intra_ret(all_day, big_amt_15), intra_ret(all_day, small_amt_05)), 10)",
+                "dsl_approximation_note": "exact",
+            },
+            {
+                "seed_id": "u_io_01",
+                "report_source": "test_v3",
+                "family": "intraday_overnight",
+                "hypothesis": "bare tail30 reversal",
+                "expr": "neg(intra_ret(close30, all))",
+                "dsl_approximation_note": "bare intra",
+            },
+        ]
+        accepted, results = validate_seed_cards(cards, allow_min_k=True, max_depth=7, max_nodes=20)
+        self.assertEqual(len(accepted), 5, results)
+        self.assertTrue(all(r.ok for r in results), results)
+        self.assertEqual({c["family"] for c in accepted}, set(ECONOMIC_FAMILIES))
+        for card in accepted:
             draft = build_factor_record_draft(card)
             self.assertEqual(_validate_factor_record(draft), [], card["seed_id"])
 
@@ -615,30 +698,32 @@ class TestAutoFactorBatch2C1Stdlib(unittest.TestCase):
     def test_pdf_distill_validate_uses_config_dsl_limits(self) -> None:
         from research.auto_factor.formula_miner.pdf_distill import _load_dsl_limits, main as pdf_distill_main, save_seed_cards
 
-        v2_cfg = REPO_ROOT / "research" / "configs" / "auto_factor_v2.json"
-        allow_mk, max_d, max_n, max_sim = _load_dsl_limits(v2_cfg)
-        self.assertFalse(allow_mk)
+        v3_cfg = REPO_ROOT / "research" / "configs" / "auto_factor_v3_unified.json"
+        allow_mk, max_d, max_n, max_sim = _load_dsl_limits(v3_cfg)
+        self.assertTrue(allow_mk)
         self.assertEqual(max_d, 7)
         self.assertEqual(max_n, 20)
         self.assertEqual(max_sim, 0.75)
 
-        # 构造深度为 6（超过默认 5、符合 v2 配置 7）的合法种子卡片，验证 --validate 读取 --config
+        # 构造深度为 7（超过严格配置 5、符合 v3 配置 7）的合法种子卡片，验证 --validate 读取 --config
         depth6_card = {
             "seed_id": "depth6_test_card",
             "report_source": "2026-test",
             "family": "volume_price",
-            "hypothesis": "depth 6 test card validated against v2 config.",
-            "expr": "cs_rank(neg(ts_mean(safe_div(abs(intraday_ret), safe_div(amount, amt_ma20)), 20)))",
-            "dsl_approximation_note": "depth 6 formula",
+            "hypothesis": "depth 7 test card validated against v3 config.",
+            "expr": "cs_rank(neg(ts_mean(safe_div(abs(rel_diff(adj_close, adj_open)), safe_div(amount, ts_mean(amount, 20))), 20)))",
+            "dsl_approximation_note": "depth 7 formula",
         }
         with tempfile.TemporaryDirectory() as tmp:
-            tmp_jsonl = Path(tmp) / "depth6.jsonl"
+            tmp_jsonl = Path(tmp) / "depth7.jsonl"
+            strict_cfg = Path(tmp) / "strict_d5.json"
+            strict_cfg.write_text(json.dumps({"dsl": {"max_depth": 5, "max_nodes": 15, "max_similarity": 0.75}}), encoding="utf-8")
             save_seed_cards(tmp_jsonl, [depth6_card])
-            # 使用 v2 配置应校验通过（不触发 SystemExit(1)）
-            pdf_distill_main(["--validate", str(tmp_jsonl), "--config", str(v2_cfg)])
-            # 若回退到默认 depth=5（无配置文件），应校验失败触发 SystemExit(1)
+            # 使用 v3 配置（depth=7）应校验通过
+            pdf_distill_main(["--validate", str(tmp_jsonl), "--config", str(v3_cfg)])
+            # 若配置收紧到 depth=5，应校验失败触发 SystemExit(1)
             with self.assertRaises(SystemExit) as ctx:
-                pdf_distill_main(["--validate", str(tmp_jsonl), "--config", str(Path(tmp) / "missing.json")])
+                pdf_distill_main(["--validate", str(tmp_jsonl), "--config", str(strict_cfg)])
             self.assertEqual(ctx.exception.code, 1)
 
 
@@ -779,8 +864,6 @@ class TestAutoFactorBatch2C1Polars(unittest.TestCase):
                 "min_cs_n": 30,
             },
             "engine": {
-                "eval_mode": "pure_v2",
-                "conversation_mode": "multi_turn",
                 "enable_tede_pruning": False,
                 "rounds": 1,
                 "batch_size": 1,
@@ -830,6 +913,103 @@ class TestAutoFactorBatch2C1Polars(unittest.TestCase):
             self.assertEqual(len(r0_recs2), 1)
             self.assertEqual(len(prompts_seen), 2)
             self.assertEqual(message_lens_seen, [2, 4])
+
+    def test_distill_prompt_and_from_text_mixed_freq(self) -> None:
+        from research.auto_factor.common.llm_client import LLMClient, LLMConfig
+        from research.auto_factor.formula_miner.pdf_distill import (
+            build_distill_messages,
+            distill_text_with_llm,
+            main as pdf_distill_main,
+        )
+
+        # allow_min_k=True, require_min_k_fields=False 不得强制要求 intra_*
+        msgs_free = build_distill_messages("excerpt", report_source="r1", allow_min_k=True, require_min_k_fields=False)
+        self.assertNotIn("MUST reference at least one", msgs_free[1]["content"])
+        self.assertIn("Freely choose bare", msgs_free[1]["content"])
+
+        msgs_req = build_distill_messages("excerpt", report_source="r1", allow_min_k=True, require_min_k_fields=True)
+        self.assertIn("MUST reference at least one", msgs_req[1]["content"])
+
+        # 验证 distill_text_with_llm + seed_id slug 清洗 + 纯日频/日内混合校验通过
+        mock_cards = [
+            {
+                "seed_id": "Test-Daily-CLV",
+                "report_source": "demo_report",
+                "family": "intraday_overnight",
+                "hypothesis": "Close location value captures intraday buying pressure.",
+                "expr": "bar_pos(adj_close, adj_high, adj_low)",
+                "dsl_approximation_note": "Direct daily CLV formula.",
+            },
+            {
+                "seed_id": "test_intra_tail",
+                "report_source": "demo_report",
+                "family": "intraday_overnight",
+                "hypothesis": "Late-session return reverses next week.",
+                "expr": "neg(intra_ret(close30, all))",
+                "dsl_approximation_note": "Direct close30 return.",
+            },
+        ]
+
+        def fake_post(url: str, headers: dict, payload: dict, timeout_s: float):
+            self.assertGreaterEqual(payload["max_tokens"], 65536)
+            return (
+                200,
+                {
+                    "model": payload["model"],
+                    "choices": [{"message": {"content": json.dumps(mock_cards)}}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 100, "total_tokens": 200},
+                },
+                "",
+            )
+
+        client = LLMClient(
+            LLMConfig(base_url="http://127.0.0.1:1/v1", api_key="k", model="m", min_interval_s=0.0),
+            run_id="test_distill_text",
+            post_fn=fake_post,
+            sleep_fn=lambda _: None,
+        )
+        accepted = distill_text_with_llm(
+            "Sample report text.",
+            client,
+            report_source="demo_report",
+            allow_min_k=True,
+            require_min_k_fields=False,
+        )
+        self.assertEqual(len(accepted), 2)
+        self.assertEqual(accepted[0]["seed_id"], "test_daily_clv")
+        self.assertEqual(accepted[0]["freq"], "daily")
+        self.assertEqual(accepted[1]["freq"], "min1_agg")
+
+        # CLI --from-text 烟测
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            txt_p = Path(tmp) / "rpt.txt"
+            out_p = Path(tmp) / "out_seeds.jsonl"
+            txt_p.write_text("Sample extracted report text.", encoding="utf-8")
+            with patch(
+                "research.auto_factor.common.llm_client.resolve_llm_config",
+                return_value=LLMConfig(base_url="http://127.0.0.1:1/v1", api_key="k", model="m", min_interval_s=0.0),
+            ), patch(
+                "research.auto_factor.common.llm_client.LLMClient",
+                return_value=client,
+            ), redirect_stdout(io.StringIO()):
+                pdf_distill_main(
+                    [
+                        "--from-text",
+                        str(txt_p),
+                        "--report-source",
+                        "demo_report",
+                        "--merge-into",
+                        str(out_p),
+                        "--config",
+                        str(REPO_ROOT / "research" / "configs" / "auto_factor_v3_unified.json"),
+                    ]
+                )
+            self.assertTrue(out_p.exists())
+            self.assertEqual(len(out_p.read_text(encoding="utf-8").strip().splitlines()), 2)
 
 
 if __name__ == "__main__":

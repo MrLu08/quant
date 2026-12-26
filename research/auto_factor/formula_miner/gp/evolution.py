@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import random
 import time
@@ -17,7 +18,14 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from research.auto_factor.common.trajectory import atomic_write_text
-from research.auto_factor.formula_miner.ast_guard import DSLNode, parse_dsl, structural_similarity
+from research.auto_factor.formula_miner.ast_guard import (
+    DSLNode,
+    check_factor_hygiene,
+    check_redundant_nesting,
+    extract_intra_calls,
+    parse_dsl,
+    structural_similarity,
+)
 from research.auto_factor.formula_miner.gp.fitness import compute_gp_fitness_score
 from research.auto_factor.formula_miner.gp.tree_ops import (
     crossover_trees,
@@ -104,6 +112,24 @@ def _seed_seen_keys(records: Sequence[Mapping[str, Any]], *, allow_min_k: bool) 
     return seen
 
 
+def _seed_passed_niche_keys(records: Sequence[Mapping[str, Any]], *, allow_min_k: bool) -> set[str]:
+    """收集历史已通过因子的归一化骨架指纹，阻止 GP 仅做纯换窗口变体。"""
+    niches: set[str] = set()
+    for rec in records:
+        if not bool(rec.get("passed")):
+            continue
+        for raw in (rec.get("expr"), (rec.get("metrics") or {}).get("tede_pruned_from")):
+            text = str(raw or "").strip()
+            if not text:
+                continue
+            try:
+                node = simplify_ast(parse_dsl(text, allow_min_k=allow_min_k))
+                niches.add(semantic_key(node, normalize_windows=True, strip_outer_sign=True))
+            except ValueError:
+                continue
+    return niches
+
+
 def _build_warm_start_individuals(
     warm_records: Sequence[Mapping[str, Any]],
     *,
@@ -172,6 +198,8 @@ def _generate_random_batch(
     *,
     gp_cfg: GPConfig,
     seen_exact: set[str],
+    blocked_niches: set[str] | None = None,
+    allowed_fields: Sequence[str] | None = None,
 ) -> list[tuple[str, DSLNode, str]]:
     out: list[tuple[str, DSLNode, str]] = []
     batch_nodes: list[DSLNode] = []
@@ -188,11 +216,14 @@ def _generate_random_batch(
             target_depth=d,
             method=method,
             allow_min_k=gp_cfg.allow_min_k,
+            allowed_fields=allowed_fields,
             max_depth=gp_cfg.max_depth,
             max_nodes=gp_cfg.max_nodes,
         )
         exact = semantic_key(node, normalize_windows=False, strip_outer_sign=False)
         if exact in seen_exact:
+            continue
+        if blocked_niches and semantic_key(node, normalize_windows=True, strip_outer_sign=True) in blocked_niches:
             continue
         if not _passes_batch_similarity(node, batch_nodes, max_similarity=gp_cfg.max_similarity):
             continue
@@ -219,34 +250,148 @@ def _choose_operator(gp_cfg: GPConfig, rng: random.Random) -> str:
     return items[0][0]
 
 
+def _prune_hof_by_corr(
+    hof: Sequence[GPIndividual],
+    evaluator: CandidateEvaluator,
+    gp_cfg: GPConfig,
+    *,
+    generation: int,
+) -> tuple[list[GPIndividual], str | None]:
+    """名人堂多样性监控：高相关冗余个体修剪与近亲繁殖早停。"""
+    if len(hof) < 2 or not hasattr(evaluator, "compute_pairwise_corr"):
+        return list(hof), None
+    corr_map = evaluator.compute_pairwise_corr([ind.expr for ind in hof])  # type: ignore[attr-defined]
+    if not corr_map:
+        return list(hof), None
+
+    pairs: list[float] = []
+    exprs = [ind.expr for ind in hof]
+    for i in range(len(exprs)):
+        for j in range(i + 1, len(exprs)):
+            key = (exprs[i], exprs[j])
+            rev = (exprs[j], exprs[i])
+            if key in corr_map or rev in corr_map:
+                pairs.append(abs(float(corr_map.get(key, corr_map.get(rev, 0.0)))))
+
+    stop_reason: str | None = None
+    if generation >= 2 and len(hof) >= 4 and len(pairs) >= 3:
+        mean_abs_corr = sum(pairs) / float(len(pairs))
+        if mean_abs_corr > float(gp_cfg.hof_stopping_corr):
+            stop_reason = f"hof_mean_abs_corr={mean_abs_corr:.3f}>{gp_cfg.hof_stopping_corr:.2f}"
+
+    max_drop = int(round(len(hof) * float(gp_cfg.hof_prune_ratio)))
+    if max_drop <= 0 or float(gp_cfg.hof_prune_ratio) <= 0.0:
+        return list(hof), stop_reason
+
+    kept: list[GPIndividual] = []
+    dropped = 0
+    for ind in hof:
+        too_corr = False
+        for prev in kept:
+            key = (ind.expr, prev.expr)
+            rev = (prev.expr, ind.expr)
+            if key in corr_map or rev in corr_map:
+                rho = abs(float(corr_map.get(key, corr_map.get(rev, 0.0))))
+                if rho > float(gp_cfg.hof_max_corr):
+                    too_corr = True
+                    break
+        if too_corr and dropped < max_drop:
+            dropped += 1
+            continue
+        kept.append(ind)
+    return kept, stop_reason
+
+
+def _select_diverse_elites_for_cert(
+    new_candidates: Sequence[GPIndividual],
+    warm_exprs: Sequence[str],
+    evaluator: CandidateEvaluator,
+    gp_cfg: GPConfig,
+) -> list[GPIndividual]:
+    """Stage 2 终审导出前执行贪心相关去重（严格对照本批全部在池因子与彼此，宁缺毋滥）。"""
+    if not new_candidates:
+        return []
+
+    max_corr = float(gp_cfg.hof_max_corr)
+    pool_limit = max(int(gp_cfg.hof_size) * 3, 40)
+    hard_cands = [ind for ind in new_candidates if ind.hard_pass]
+    work_cands = [
+        ind
+        for ind in (hard_cands if hard_cands else list(new_candidates))
+        if abs(float((ind.metrics or {}).get("max_pool_corr") or 0.0)) <= max_corr
+    ][:pool_limit]
+    if not work_cands:
+        return []
+    if not hasattr(evaluator, "compute_pairwise_corr"):
+        return list(work_cands[: int(gp_cfg.hof_size)])
+
+    eval_warm = getattr(evaluator, "_warm_exprs", ())
+    all_warm = list(dict.fromkeys([*warm_exprs, *eval_warm]))
+    all_exprs = list(dict.fromkeys([*all_warm, *(ind.expr for ind in work_cands)]))
+    corr_map = evaluator.compute_pairwise_corr(all_exprs)  # type: ignore[attr-defined]
+    if not corr_map:
+        return list(work_cands[: int(gp_cfg.hof_size)])
+
+    selected: list[GPIndividual] = []
+    ref_exprs: list[str] = list(all_warm)
+    for ind in work_cands:
+        if len(selected) >= int(gp_cfg.hof_size):
+            break
+        too_corr = False
+        for ref_ex in ref_exprs:
+            if ref_ex == ind.expr:
+                continue
+            key = (ind.expr, ref_ex)
+            rev = (ref_ex, ind.expr)
+            if key in corr_map or rev in corr_map:
+                rho = abs(float(corr_map.get(key, corr_map.get(rev, 0.0))))
+                if rho > max_corr:
+                    too_corr = True
+                    break
+        if too_corr:
+            continue
+        selected.append(ind)
+        ref_exprs.append(ind.expr)
+    return selected
+
+
 def _render_gp_summary_md(result: GPResult) -> str:
     lines = [
         "# AutoFactor DSL-GP 演化摘要",
         "",
         f"- **配置**：`pop={result.config.population_size}`, `gens={result.config.generations}`, "
         f"`max_evals={result.config.max_evals}`, `seed={result.config.seed}`",
-        f"- **实测统计**：新增评估 `{result.total_new_evals}` 个候选 | 演化 `{result.generations_run}` 代 | 耗时 `{result.elapsed_s:.2f}s`",
+        f"- **实测统计**：新增评估 `{result.total_new_evals}` 个候选 | 演化 `{result.generations_run}` 代 | 耗时 `{result.elapsed_s:.2f}s`"
+        + (f" | 早停：`{result.early_stopped_reason}`" if result.early_stopped_reason else ""),
         "",
         "## Hall of Fame（Stage 1 语义生态位精英）",
         "",
-        "| 排名 | 来源 | 家族 | 公式 | Fitness | O2O RIC | 单调性 | LongEx | 节点数 |",
-        "|---:|---|---|---|---:|---:|---:|---:|---:|",
+        "| 排名 | 来源 | 家族 | 公式 | Fitness | O2O RIC | 单调性 | LongEx | NetLEx | Turn | MaxCorr | 节点数 |",
+        "|---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for idx, ind in enumerate(result.hall_of_fame, start=1):
         m = ind.metrics
+        net_val = m.get("net_long_excess_ann_ret")
+        net_str = f"{float(net_val)*100:+.2f}%" if net_val is not None else "-"
+        turn_val = m.get("q_top_turnover")
+        turn_str = f"{float(turn_val)*100:.1f}%" if turn_val is not None else "-"
+        corr_val = m.get("max_pool_corr")
+        corr_str = f"{float(corr_val):.3f}" if corr_val is not None else "-"
         lines.append(
             f"| {idx} | `{ind.origin}` | `{ind.family}` | `{ind.expr}` | {ind.fitness:+.4f} | "
             f"{float(m.get('o2o_rank_ic') or 0.0):+.4f} | {float(m.get('monotonicity') or 0.0):+.3f} | "
-            f"{float(m.get('long_excess_ann_ret') or 0.0)*100:+.2f}% | {ind.ast_size} |"
+            f"{float(m.get('long_excess_ann_ret') or 0.0)*100:+.2f}% | {net_str} | {turn_str} | {corr_str} | {ind.ast_size} |"
         )
     if result.certified_results:
-        lines.extend(["", "## Stage 2 `pure_eval` v2.1 精确终审结果", ""])
+        lines.extend(["", "## Stage 2 `pure_eval` v2.2 精确终审结果", ""])
         for r in result.certified_results:
             lines.append(
                 f"- **[{r.get('tier')}]** `{r.get('factor_name')}` = `{r.get('expr')}` | "
                 f"O2O={float(r.get('o2o_rank_ic') or 0.0):+.4f}, ICIR={float(r.get('o2o_rank_icir') or 0.0):.2f}, "
                 f"LongEx={float(r.get('long_excess_ann_ret') or 0.0)*100:+.2f}%, "
-                f"NetLEx={float(r.get('net_long_excess_ann_ret') or 0.0)*100:+.2f}%"
+                f"NetLEx={float(r.get('net_long_excess_ann_ret') or 0.0)*100:+.2f}%, "
+                f"Turn={float(r.get('q_top_turnover') or 0.0)*100:.1f}%, "
+                f"MaxCorr={float(r.get('max_abs_active_corr') or 0.0):.3f}"
             )
     lines.append("")
     return "\n".join(lines)
@@ -258,6 +403,7 @@ def run_gp_evolution(
     *,
     warm_start_records: Sequence[Mapping[str, Any]] = (),
     existing_records: Sequence[Mapping[str, Any]] = (),
+    pool_cols: Sequence[str] = (),
     pure_eval_cfg: Mapping[str, Any] | None = None,
     run_dir: Path | str | None = None,
     certify: bool = True,
@@ -266,13 +412,23 @@ def run_gp_evolution(
     t0 = time.perf_counter()
     rng = random.Random(int(gp_cfg.seed))
     pe_cfg = dict(pure_eval_cfg or {})
+    avail_fields: tuple[str, ...] | None = (
+        tuple(gp_cfg.allowed_fields)
+        if gp_cfg.allowed_fields is not None
+        else (tuple(evaluator.available_fields) if hasattr(evaluator, "available_fields") else None)  # type: ignore[attr-defined]
+    )
 
-    seen_exact = _seed_seen_keys(existing_records, allow_min_k=gp_cfg.allow_min_k)
+    seen_exact = _seed_seen_keys(existing_records, allow_min_k=True)
+    passed_niches = _seed_passed_niche_keys(
+        [*existing_records, *warm_start_records],
+        allow_min_k=True,
+    )
     all_evaluated: list[GPIndividual] = []
     gen_stats: list[GPGenerationStats] = []
     inverted_leads: list[tuple[float, DSLNode]] = []
     flipped_keys: set[str] = set()
     total_new_evals = 0
+    early_stopped_reason: str | None = None
 
     def _eval_and_record(specs: Sequence[tuple[str, DSLNode, str]], generation: int) -> list[GPIndividual]:
         nonlocal total_new_evals
@@ -285,6 +441,44 @@ def run_gp_evolution(
         for item in raw_results:
             ex = str(item["expr"])
             node, origin = node_map[ex]
+            fc = item.get("flipped_candidate")
+            used_flip = False
+            if isinstance(fc, Mapping) and fc.get("expr"):
+                f_expr = str(fc["expr"])
+                try:
+                    f_node = simplify_ast(parse_dsl(f_expr, allow_min_k=gp_cfg.allow_min_k))
+                    f_node = parse_dsl(format_dsl(f_node), allow_min_k=gp_cfg.allow_min_k)
+                except ValueError:
+                    f_node = None
+                if (
+                    f_node is not None
+                    and f_node.depth <= gp_cfg.max_depth
+                    and f_node.size <= gp_cfg.max_nodes
+                    and check_redundant_nesting(f_node) is None
+                    and check_factor_hygiene(f_node) is None
+                ):
+                    f_exact = semantic_key(f_node, normalize_windows=False, strip_outer_sign=False)
+                    f_niche = semantic_key(f_node, normalize_windows=True, strip_outer_sign=True)
+                    if f_exact not in seen_exact and f_niche not in passed_niches:
+                        seen_exact.add(f_exact)
+                        ind = _make_individual(
+                            expr=format_dsl(f_node),
+                            node=f_node,
+                            fitness=float(fc["fitness"]),
+                            generation=generation,
+                            origin=f"{origin}_flip",
+                            hard_pass=bool(fc.get("hard_pass")),
+                            sign_inverted=bool(fc.get("sign_inverted")),
+                            metrics=dict(fc.get("metrics") or {}),
+                            allow_min_k=gp_cfg.allow_min_k,
+                        )
+                        inds.append(ind)
+                        all_evaluated.append(ind)
+                        total_new_evals += 1
+                        used_flip = True
+            if used_flip:
+                continue
+
             m = dict(item.get("metrics") or {})
             ind = _make_individual(
                 expr=ex,
@@ -307,6 +501,7 @@ def run_gp_evolution(
 
     # --- 第 0 代：热启动导入 + 随机初始种群 ---
     population: list[GPIndividual] = []
+    warm_exprs: list[str] = []
     if warm_start_records:
         warm_inds = _build_warm_start_individuals(
             warm_start_records,
@@ -314,13 +509,21 @@ def run_gp_evolution(
             pure_eval_cfg=pe_cfg,
             seen_exact=seen_exact,
         )
+        warm_exprs = [ind.expr for ind in warm_inds]
         population.extend(warm_inds)
         random_n = max(2, round(gp_cfg.population_size * gp_cfg.warm_start_random_ratio))
         init_budget = min(random_n, max(0, gp_cfg.max_evals - total_new_evals))
     else:
         init_budget = min(gp_cfg.population_size, gp_cfg.max_evals)
 
-    init_specs = _generate_random_batch(init_budget, rng, gp_cfg=gp_cfg, seen_exact=seen_exact)
+    init_specs = _generate_random_batch(
+        init_budget,
+        rng,
+        gp_cfg=gp_cfg,
+        seen_exact=seen_exact,
+        blocked_niches=passed_niches,
+        allowed_fields=avail_fields,
+    )
     init_new_inds = _eval_and_record(init_specs, generation=0)
     population = _select_niche_survivors([*population, *init_new_inds], gp_cfg.population_size)
     hof = _select_niche_survivors(population, gp_cfg.hof_size)
@@ -379,20 +582,46 @@ def run_gp_evolution(
             exact = semantic_key(fixed, normalize_windows=False, strip_outer_sign=False)
             if exact in seen_exact:
                 continue
+            if semantic_key(fixed, normalize_windows=True, strip_outer_sign=True) in passed_niches:
+                continue
             seen_exact.add(exact)
             batch_nodes.append(fixed)
             cand_specs.append((format_dsl(fixed), fixed, "sign_flip"))
 
-        # 2) 锦标赛选择 + 闭合遗传算子生成其余后代
+        # 2) 预留随机移民配额（每代持续注入全新算子/字段组合）
+        imm_n = 0
+        if float(gp_cfg.immigration_ratio) > 0.0 and offspring_target >= 4:
+            imm_n = max(1, round(offspring_target * float(gp_cfg.immigration_ratio)))
+            imm_n = min(imm_n, max(0, offspring_target - len(cand_specs)))
+        evolve_target = offspring_target - imm_n
+
+        # 3) 锦标赛选择 + 闭合遗传算子生成其余后代
+        intra_pop = [ind for ind in population if extract_intra_calls(pop_nodes[ind.expr])]
+        novel_pop = [ind for ind in population if ind.semantic_niche_key not in passed_niches]
         attempts = 0
         max_attempts = max(64, offspring_target * 25)
-        while len(cand_specs) < offspring_target and attempts < max_attempts:
+        while len(cand_specs) < evolve_target and attempts < max_attempts:
             attempts += 1
             op_choice = _choose_operator(gp_cfg, rng)
-            p_a = _tournament_pick(population, gp_cfg.tournament_k, rng)
+            pm_mode = "window"
+            origin = op_choice
+            if op_choice == "param_mut":
+                if intra_pop and (not novel_pop or rng.random() < 0.60):
+                    p_a = _tournament_pick(intra_pop, gp_cfg.tournament_k, rng)
+                    pm_mode = "intra"
+                    origin = "intra_param_mut"
+                elif novel_pop:
+                    p_a = _tournament_pick(novel_pop, gp_cfg.tournament_k, rng)
+                    pm_mode = "window"
+                    origin = "param_mut"
+                else:
+                    op_choice = "crossover" if len(population) >= 2 else "op_hoist"
+                    origin = op_choice
+                    p_a = _tournament_pick(population, gp_cfg.tournament_k, rng)
+            else:
+                p_a = _tournament_pick(population, gp_cfg.tournament_k, rng)
             node_a = pop_nodes[p_a.expr]
             child: DSLNode | None = None
-            origin = op_choice
 
             if op_choice == "crossover" and len(population) >= 2:
                 p_b = _tournament_pick(population, gp_cfg.tournament_k, rng)
@@ -412,6 +641,7 @@ def run_gp_evolution(
                 child = mutate_param(
                     node_a,
                     rng,
+                    mode=pm_mode,
                     allow_min_k=gp_cfg.allow_min_k,
                     max_depth=gp_cfg.max_depth,
                     max_nodes=gp_cfg.max_nodes,
@@ -421,6 +651,7 @@ def run_gp_evolution(
                     node_a,
                     rng,
                     allow_min_k=gp_cfg.allow_min_k,
+                    allowed_fields=avail_fields,
                     max_depth=gp_cfg.max_depth,
                     max_nodes=gp_cfg.max_nodes,
                 )
@@ -437,8 +668,10 @@ def run_gp_evolution(
             exact = semantic_key(child, normalize_windows=False, strip_outer_sign=False)
             if exact in seen_exact:
                 continue
-            # 窗口变异允许同代局部精调，其余结构变体需保持批次骨架差异度
-            if origin != "param_mut" and not _passes_batch_similarity(
+            if semantic_key(child, normalize_windows=True, strip_outer_sign=True) in passed_niches:
+                continue
+            # 窗口/日内切片变异允许同代局部精调，其余结构变体需保持批次骨架差异度
+            if origin not in ("param_mut", "intra_param_mut") and not _passes_batch_similarity(
                 child, batch_nodes, max_similarity=gp_cfg.max_similarity
             ):
                 continue
@@ -446,27 +679,57 @@ def run_gp_evolution(
             batch_nodes.append(child)
             cand_specs.append((format_dsl(child), child, origin))
 
-        # 若算子碰壁导致配额未满，补少量随机新树保持探索活力
+        # 4) 注入每代随机移民树或补齐算子碰壁缺口
         if len(cand_specs) < offspring_target:
             fill_specs = _generate_random_batch(
                 offspring_target - len(cand_specs),
                 rng,
                 gp_cfg=gp_cfg,
                 seen_exact=seen_exact,
+                blocked_niches=passed_niches,
+                allowed_fields=avail_fields,
             )
             cand_specs.extend(fill_specs)
 
         new_inds = _eval_and_record(cand_specs, generation=gen)
-        elites = population[: gp_cfg.elitism]
-        population = _select_niche_survivors([*elites, *population, *new_inds], gp_cfg.population_size)
+        population = _select_niche_survivors([*population, *new_inds], gp_cfg.population_size)
         hof = _select_niche_survivors([*hof, *new_inds], gp_cfg.hof_size)
+        hof, early_reason = _prune_hof_by_corr(hof, evaluator, gp_cfg, generation=gen)
+        if gen >= 1 and hasattr(evaluator, "append_ref_exprs"):
+            ortho_new = [
+                ind.expr
+                for ind in hof
+                if ind.generation == gen
+                and ind.origin != "warm_start"
+                and ind.hard_pass
+                and abs(float((ind.metrics or {}).get("max_pool_corr") or 0.0)) <= float(gp_cfg.hof_max_corr)
+            ][:2]
+            if ortho_new:
+                evaluator.append_ref_exprs(ortho_new)  # type: ignore[attr-defined]
         _record_gen_stats(gen, len(new_inds))
+        if early_reason is not None:
+            early_stopped_reason = early_reason
+            break
 
-    # Stage 2 终审只送入本轮 GP 新发现的精英（不重复评测 warm_start 已过检因子）
-    new_elites = tuple(ind for ind in hof if ind.origin != "warm_start")
+    # Stage 2 终审只从本轮 GP 新发现中按生态位 + 本批池内相关贪心去重挑选（宁缺毋滥）
+    new_only = [
+        ind
+        for ind in all_evaluated
+        if ind.origin != "warm_start" and ind.semantic_niche_key not in passed_niches
+    ]
+    new_candidates = _select_niche_survivors(new_only, max(gp_cfg.hof_size * 3, len(new_only)))
+    new_elites = tuple(_select_diverse_elites_for_cert(new_candidates, warm_exprs, evaluator, gp_cfg))
     certified: list[dict[str, Any]] = []
     if certify and new_elites and hasattr(evaluator, "certify_elites"):
-        certified = evaluator.certify_elites(new_elites, existing_records=existing_records)
+        cert_sig = inspect.signature(evaluator.certify_elites)
+        if "pool_cols" in cert_sig.parameters:
+            certified = evaluator.certify_elites(
+                new_elites,
+                existing_records=existing_records,
+                pool_cols=pool_cols,
+            )
+        else:
+            certified = evaluator.certify_elites(new_elites, existing_records=existing_records)
 
     elapsed_s = time.perf_counter() - t0
     result = GPResult(
@@ -478,6 +741,7 @@ def run_gp_evolution(
         generation_stats=tuple(gen_stats),
         certified_results=tuple(certified),
         elapsed_s=round(elapsed_s, 3),
+        early_stopped_reason=early_stopped_reason,
     )
 
     if run_dir is not None:
